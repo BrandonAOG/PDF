@@ -3575,9 +3575,15 @@ function onPageVisibility(entries) {
 function khzPageDrawn(ps) {
   const hid = String(ps.renderedKey || '').split('|')[4] || '';
   if (ps.canvasHidden !== hid) { ps.canvasHidden = hid; renderPageAnnots(ps.n); }
-  ps.wrapper.querySelectorAll('.ff.pending').forEach(el => el.classList.remove('pending')); document.dispatchEvent(new CustomEvent('khz-page-drawn', { detail: ps.n }));
+  // (a field's typed value keeps showing in its box until a picture drawn with that value is up: a drawing started
+  // before the value was stored — still on its way when the field was left — doesn't take it away. 2402, Brandon's
+  // video: the text he typed vanished for ~4 s after he left the field)
+  if (ps.renderedKey === renderKey(ps)) ps.wrapper.querySelectorAll('.ff.pending').forEach(el => el.classList.remove('pending'));
+  document.dispatchEvent(new CustomEvent('khz-page-drawn', { detail: ps.n }));
 }
-function renderKey(ps) { return `${state.scale}|${effRot(ps.n)}|${state.background || ''}|${state.ocVersion}|${(state.nativeHidden || {})[ps.n] || ''}|${state.formVersion || 0}`; }
+// (2402: and the page's Edit PDF in-memory changes, app2e khzNeSync — the zoomed-in sharp parts are drawn again with them;
+// they kept showing a moved picture in both places until you zoomed out)
+function renderKey(ps) { return `${state.scale}|${effRot(ps.n)}|${state.background || ''}|${state.ocVersion}|${(state.nativeHidden || {})[ps.n] || ''}|${state.formVersion || 0}|${(state.khzNE && state.khzNE.doc === state.pdfDoc && state.khzNE.ver[ps.n]) || ''}`; }
 
 function ensureRendered(ps) {
   if (state._khzZoomHold) return;   // a file is opening: its pages are drawn once its opening zoom is set (app10)
@@ -3808,8 +3814,24 @@ async function renderPageTile(ps, forKey) {
 // cleaned (khzCleanPageText, app134), kept with the page (a reused document doesn't read it again), and
 // underline/strikeout lines are lined up with the text once it arrives (khzTextArrived, app124)
 const khzPageTextCache = new WeakMap();
-// reading a page's text from the PDF (Search › Fast Find in app184 adds its saved copy here)
+// reading a page's text from the PDF (Search › Fast Find in app184 keeps a copy of what is read here)
 function khzFetchPageText(n, pg) { return pg.getTextContent(); }
+// (2402: Fast Find's saved copy is for words and places only — search, the word index, "does it have text".
+// Its font names (g_d2_f4) belong to the load that saved it; on a reopen they point at nothing, so Edit PDF lost the
+// red/bold parts of a box and Format showed black. Everything that needs fonts reads the PDF (getTextContent);
+// the sweeps that only need words read khzWordsText, which uses the saved copy when the page isn't read yet.
+// One answer per page for the document's life, so search highlights line up with the search that found them.)
+function khzSavedPageText(n, pg) { return null; }
+const khzWordsCache = new WeakMap();
+function khzWordsText(n) {
+  const tcs = state.textCache; let m = khzWordsCache.get(tcs); if (!m) khzWordsCache.set(tcs, m = {});
+  if (!m[n]) {
+    const pg = state.pages[n].origPage;
+    const p = m[n] = tcs[n] || Promise.resolve(khzSavedPageText(n, pg)).then(s => s ? khzCleanPageText(n, s, pg) : getTextContent(n));
+    p.catch(() => { if (m[n] === p) delete m[n]; });
+  }
+  return m[n];
+}
 function getTextContent(n) {
   if (!state.textCache[n]) {
     const pg = state.pages[n].origPage;
@@ -4134,15 +4156,30 @@ window.addEventListener('blur', () => { khzKeysDown.clear(); khzWheelSync(); });
 // desktop: Ctrl / ⌘ held on the keyboard + wheel zooms the pages, so the wheel mustn't scroll them too
 if (!khzBrowserZooms) khzWheelHold(() => khzKeysDown.has('Control') || khzKeysDown.has('Meta'), e => { if (e.ctrlKey || e.metaKey) e.preventDefault(); });
 
-let wheelLock = 0;
+// Ctrl + wheel: every notch is one stop on the zoom list, like Acrobat (2402, Brandon's videos: Acrobat went from 100% to
+// 6400% in 2.3 s of fast turning, jumping over stops it hadn't drawn yet). Until 2402 a notch within 0.12 s of the last
+// zoom was dropped, so turning fast did little. The notches that come in before the next frame are added up and zoomed
+// at once. A trackpad pinch (small steps, not whole clicks) zooms one stop for every 60 px of it.
+let khzWheelZ = { n: 0, acc: 0, raf: 0, anchor: null };
 $('canvas-area').addEventListener('wheel', e => {
   if (!e.ctrlKey && !e.metaKey) return;
   if (khzBrowserZooms) e.preventDefault();
-  const now = Date.now();
-  if (now - wheelLock < 120) return;
-  wheelLock = now;
-  const anchor = anchorFromEvent(e);
-  if (e.deltaY < 0) zoomIn(anchor); else zoomOut(anchor);
+  const Z = khzWheelZ; let n = 0;   // (stops: + in, − out)
+  if (e.deltaMode === 0 && Math.abs(e.deltaY) >= 50 && e.wheelDeltaY && e.wheelDeltaY % 120 === 0) n = -Math.sign(e.deltaY) * Math.max(1, Math.abs(e.wheelDeltaY) / 120);   // wheel clicks (two come as 240)
+  else if (e.deltaMode === 1) n = -Math.sign(e.deltaY) * Math.max(1, Math.round(Math.abs(e.deltaY) / 3));
+  else if (e.deltaMode === 2) n = -Math.sign(e.deltaY);
+  else if (e.deltaY) {
+    if (Z.acc && Math.sign(Z.acc) !== Math.sign(-e.deltaY)) Z.acc = 0;
+    Z.acc += -e.deltaY; n = Math.trunc(Z.acc / 60); Z.acc -= n * 60;
+  }
+  if (!n) return;
+  if (Z.n && Math.sign(Z.n) !== Math.sign(n)) Z.n = 0;   // (turned back: the newest direction)
+  Z.n += n; Z.anchor = anchorFromEvent(e);
+  if (!Z.raf) Z.raf = requestAnimationFrame(() => {
+    const k = Z.n, a = Z.anchor; Z.n = 0; Z.raf = 0; if (!k) return;
+    if (typeof khzZoomStep === 'function') setZoom(khzZoomStep(state.scale, k), a);
+    else for (let i = 0; i < Math.abs(k); i++) (k > 0 ? zoomIn : zoomOut)(a);
+  });
 }, { passive: !khzBrowserZooms });
 
 function anchorFromEvent(e) {
@@ -5162,18 +5199,44 @@ async function takeSnapshot(ps, p1, p2) {
 // ================================================================
 //  HISTORY / UNDO
 // ================================================================
+// (2402) UNDO STEPS KEEP PICTURES ONCE. Each undo step is the markups written out as text; a picture's data (a stamp
+// made into a picture, an added image, a signature: data: URLs of up to megabytes) was written into every one of the
+// 100 steps. Brandon's crash (AOG, "… Risers_1.pdf", 46 min in): 3.1 GB of undo text, and writing one more stamp into
+// every step ran the app out of memory. Now a long piece of data is kept once in khzPix and a step holds its name.
+const khzPix = { byKey: new Map(), byVal: new Map(), seq: 0, bytes: 0, pushes: 0 };
+const KHZ_PIX_MIN = 8192;
+function khzPixKey(v) {
+  let k = khzPix.byVal.get(v);
+  if (!k) { k = 'khzpx:' + (++khzPix.seq); khzPix.byVal.set(v, k); khzPix.byKey.set(k, v); khzPix.bytes += v.length * 2; }
+  return k;
+}
+const khzSnapOut = (k, v) => typeof v === 'string' && v.length >= KHZ_PIX_MIN ? khzPixKey(v) : v;
+const khzSnapIn = (k, v) => typeof v === 'string' && v.length < 24 && v.startsWith('khzpx:') && khzPix.byKey.has(v) ? khzPix.byKey.get(v) : v;
+function khzSnap(list) { return JSON.stringify(list, khzSnapOut); }
+function khzUnsnap(text) { return JSON.parse(text, khzSnapIn); }
+// pieces no undo step (of any open document, or its whole-document undo) still names are let go of
+function khzPixPrune() {
+  const used = new Set(), see = t => { if (typeof t === 'string' && t.includes('khzpx:')) for (const m of t.matchAll(/"(khzpx:\d+)"/g)) used.add(m[1]); };
+  const scan = S => { if (!S) return; (S.history || []).forEach(see); [S.docUndo, S.docRedo].forEach(l => (l || []).forEach(e => { see(e.annotations); (e.history || []).forEach(see); })); };
+  scan(state); (state.docTabs || []).forEach(t => t && t.live && t.live.S && t.live.S !== state && scan(t.live.S));
+  for (const [k, v] of khzPix.byKey) if (!used.has(k)) { khzPix.byKey.delete(k); khzPix.byVal.delete(v); khzPix.bytes -= v.length * 2; }
+}
 function pushHistory(dirty = true) {
-  const snapshot = JSON.stringify(state.annotations);
+  const snapshot = khzSnap(state.annotations);
   state.history = state.history.slice(0, state.historyIndex + 1);
   state.history.push(snapshot);
   if (state.history.length > 100) state.history.shift();
   state.historyIndex = state.history.length - 1;
+  if (++khzPix.pushes % 25 === 0 || khzPix.bytes > 400e6) { try { khzPixPrune(); } catch (e) {} }
   if (dirty) markDirty();
   renderCommentList();
   if (state.leftPanelMode === 'signatures') loadLeftPanel('signatures');
 }
 function restoreHistory() {
-  state.annotations = JSON.parse(state.history[state.historyIndex]);
+  state.annotations = khzUnsnap(state.history[state.historyIndex]);
+  // (a stamp made into a picture after this step was saved: its picture, app2b state.stampPix)
+  const sp = state.stampPix && state.stampPix.gen === state.docGen ? state.stampPix : null;
+  if (sp) state.annotations.forEach(a => { if (a.type === 'native-image' && !a.dataUrl && sp.has(a.native)) a.dataUrl = sp.get(a.native); });
   state.selectedId = null;
   syncNativeVisibility();
   syncContent();
@@ -5652,7 +5715,10 @@ async function khzStampLoop(run) {
       const dataUrl = out.toDataURL('image/png');
       // update the live object and any history snapshots
       state.annotations.filter(x => x.native === a.native).forEach(x => { x.dataUrl = dataUrl; delete x._tmpUrl; });
-      state.history = state.history.map(h => { if (h.indexOf(a.native) < 0) return h; const arr = JSON.parse(h); arr.forEach(x => { if (x.native === a.native) x.dataUrl = dataUrl; }); return JSON.stringify(arr); });
+      // (2402: undo steps saved before it was made get it when gone back to — restoreHistory — instead of every step being
+      // read and written again with the picture in it: that ran the app out of memory on a file with many stamps)
+      if (!state.stampPix || state.stampPix.gen !== gen) { state.stampPix = new Map(); state.stampPix.gen = gen; }   // (this document's: a tab keeps its own)
+      state.stampPix.set(a.native, dataUrl);
       khzStampDone(a.native);
       // (only a stamp the app now draws needs redrawing: an untouched one is still drawn by the page)
       if (!a.untouched || !a.pageAP) { renderPageAnnots(a.page); syncNativeVisibility(); }
@@ -6058,7 +6124,7 @@ function scanContent(str, imageNames, formNames) {
         let rep = '';
         if (op === "'") { td(0, -TL); rep = 'T*'; }
         if (op === '"') { rep = `${fmtNum(num(3))} Tw ${fmtNum(num(2))} Tc T*`; Tc = num(2); td(0, -TL); }
-        { const M = mMul(Tm, ctm), sx = Math.hypot(M[0], M[1]); texts.push({ start: opStart, end: i, rep, fill, font: tfont, tr: Tr, tc: Tc * sx, pt: mApply(M, 0, rise), raw: i - opStart < 600 ? str.slice(opStart, i) : '', hs: Tz / 100, size: Tfs * Math.hypot(M[2], M[3]), dir: [M[0] / (sx || 1), M[1] / (sx || 1)], ...(mcs.includes('KHZOcr') ? { ocr: true } : {}) }); }
+        { const M = mMul(Tm, ctm), sx = Math.hypot(M[0], M[1]); texts.push({ start: opStart, end: i, rep, fill, font: tfont, tr: Tr, tc: Tc * sx, pt: mApply(M, 0, rise), raw: i - opStart < 600 ? str.slice(opStart, i) : '', hs: Tz / 100, size: Tfs * Math.hypot(M[2], M[3]), dir: [M[0] / (sx || 1), M[1] / (sx || 1)], ...(mcs.includes('KHZOcr') ? { ocr: true } : {}), ...((b => b ? { box: b } : {})(mcs.find(t => /^KHZBox_/.test(t)))) }); }
         break;
       }
       case 'Do': {
@@ -6352,6 +6418,16 @@ async function getTextBlocks(n) {
       // starting where the line ends
       const dB = L.base - it.base, rt = it.fh / L.fh;
       const scriptJoin = rt >= 0.4 && rt <= 0.85 && gap > -0.3 * L.fh && gap < 0.6 * L.fh && ((dB > 0.12 * L.fh && dB < 0.65 * L.fh) || (-dB > 0.05 * L.fh && -dB < 0.45 * L.fh));
+      // (2402) pieces KHZ saved as one text box (marked /KHZBox_… in the page, app108) are one line again, whatever their
+      // colour, font or weight — the box comes back as it was saved
+      const boxJoin = !!(it.op >= 0 && prev.op >= 0 && ops && ops[it.op] && ops[prev.op] && ops[it.op].box && ops[it.op].box === ops[prev.op].box);
+      if (boxJoin && Math.abs(L.base - it.base) < tol && gap > -0.6 * it.fh && gap < 3 * it.fh) { if (!best || Math.abs(gap) < Math.abs(it.x - best.right)) best = L; continue; }
+      // (2402) a run in another colour or font that touches the line's end — "(" then a red bold address then ")", "o" then
+      // "nline", "SCALE:" then "NTS UNLESS NOTED" — is the same line, like Acrobat (each piece keeps its own colour and
+      // weight in the box): same size, same baseline, no gap bigger than a space. A file saved by an older KHZ wrote the
+      // title block's second line as three pieces, so "(14645 Tropical D)" was a box of its own under "Tank Isometrics".
+      const touchJoin = !sameOp && !ocrJoin && Math.abs(L.base - it.base) < 0.1 * Math.max(L.fh, it.fh) && Math.abs(prev.fh - it.fh) <= 0.02 * Math.max(prev.fh, it.fh) && gap > -0.1 * it.fh && gap < 0.35 * it.fh;
+      if (touchJoin) { if (!best || Math.abs(gap) < Math.abs(it.x - best.right)) best = L; continue; }
       if (!sameOp && !ocrJoin) {
         const fa = (ops && prev.op >= 0 && ops[prev.op] && ops[prev.op].fill) || prev.ffill, fb = (ops && it.op >= 0 && ops[it.op] && ops[it.op].fill) || it.ffill;
         if (fa && fb && fa !== fb) continue;
@@ -6385,8 +6461,11 @@ async function getTextBlocks(n) {
   const blocks = [];
   for (const L of lines) {
     let target = null;
+    const boxOfLine = l => { const o = state.pageTextOps && state.pageTextOps[n], it = l.items[0]; return it && it.op >= 0 && o && o[it.op] ? o[it.op].box || '' : ''; };
     const fits = (B, loose) => {
       const last = B.lines[B.lines.length - 1];
+      // (2402: lines KHZ saved as one box stay one box; lines of two saved boxes stay apart)
+      { const b1 = boxOfLine(L), b0 = boxOfLine(last); if (b1 || b0) return !!b1 && b1 === b0 && L.base > last.base; }
       const dy = L.base - last.base;
       const sameSize = Math.abs(L.fh - last.fh) <= 0.15 * Math.max(L.fh, last.fh);   // a 18 pt title over a 14 pt subtitle are two boxes, like Acrobat
       const atol = Math.max(1.5, 0.15 * L.fh);
@@ -6658,7 +6737,9 @@ function annotHandles(a, vp) {
     const xs = { w: b.x, c: b.x + b.w / 2, e: b.x + b.w }, ys = { n: b.y, m: b.y + b.h / 2, s: b.y + b.h };
     const list = [['nw', 'w', 'n'], ['n', 'c', 'n'], ['ne', 'e', 'n'], ['e', 'e', 'm'], ['se', 'e', 's'], ['s', 'c', 's'], ['sw', 'w', 's'], ['w', 'w', 'm']];
     return list
-      .filter(([dir]) => !(ASPECT_TYPES.includes(a.type) && dir.length === 1))   // pictures: corners only (keeps proportions)
+      // (signatures and pasted pictures: corners only, keeping proportions. A picture in Edit PDF has Acrobat's 8: the corners
+      // keep its proportions, the sides stretch it one way — 2402)
+      .filter(([dir]) => !(ASPECT_TYPES.includes(a.type) && a.type !== 'page-image' && dir.length === 1))
       .filter(([dir]) => !(['underline', 'strikethrough'].includes(a.type) && /[ns]/.test(dir) && dir.length === 1))
       .map(([dir, hx, hy]) => ({ kind: 'b', dir, x: xs[hx], y: ys[hy], box: b }));
   }
@@ -6738,7 +6819,7 @@ function dragSelected(d, ps, vx, vy, e) {
     if (dir.includes('s')) y2 += dy;
     if (x2 - x1 < 6) { if (dir.includes('w')) x1 = x2 - 6; else x2 = x1 + 6; }
     if (y2 - y1 < 6) { if (dir.includes('n')) y1 = y2 - 6; else y2 = y1 + 6; }
-    if (ASPECT_TYPES.includes(a.type) || (e && e.shiftKey && dir.length === 2)) {
+    if ((ASPECT_TYPES.includes(a.type) && (a.type !== 'page-image' || dir.length === 2)) || (e && e.shiftKey && dir.length === 2)) {
       const ratio = b.h / (b.w || 1), h = (x2 - x1) * ratio;
       if (dir.includes('n')) y1 = y2 - h; else y2 = y1 + h;
     }
@@ -7231,9 +7312,96 @@ function wantedHidden() {
 // the screen is updated first (the typing box's letters, the white-out over the old ones), then the page copy is
 // rebuilt: rebuilding is heavy work that would otherwise hold back that update and leave the old text showing
 function khzAfterPaint() { return new Promise(r => { let done = false; const go = () => { if (!done) { done = true; setTimeout(r, 0); } }; requestAnimationFrame(go); setTimeout(go, 50); }); }
+// (2402) in Edit PDF the page is rebuilt once you've stopped for a moment (1.2 s with no click, key, wheel or drag):
+// rebuilding a big file holds the app — about 0.45 s on the 71 MB Isometric Templates — and it ran the moment you let
+// go of a picture, so every drop stuck for a moment. What you moved, sized or typed is already shown in its place
+// meanwhile. Leaving Edit PDF rebuilds at once.
+let khzSyncLastAct = 0;
+['pointerdown', 'pointerup', 'keydown', 'wheel'].forEach(t => window.addEventListener(t, () => { khzSyncLastAct = performance.now(); }, { capture: true, passive: true }));
+async function khzSyncIdle() {
+  const t0 = performance.now();
+  while (state.activeTool === 'edit-text' && (state.drag || performance.now() - khzSyncLastAct < 1200) && performance.now() - t0 < 30000) await new Promise(r => setTimeout(r, 150));
+}
+// ================================================================
+//  (2402) EDIT PDF IN MEMORY, like Acrobat (desktop app, KHZ Overclock's native engine)
+//  Acrobat keeps each page's objects in memory while you edit: a moved picture or line is just given its new place and
+//  the page drawn again; the file is written only when you save. KHZ wrote a new copy of the whole file and opened it
+//  again for every move (about 0.45 s on a 57 MB file, the app held meanwhile, and the old spot still showed until then).
+//  Now, where the page is drawn by Overclock, the pictures and drawings KHZ draws itself, moved or deleted are hidden
+//  or moved in the engine's own copy of the page (ocCore.js setEdits) and the page drawn again there, off the app. Edited
+//  page text, a scan cleaned of its words, a drawing given a new colour or width, or anything the engine can't find,
+//  still goes the old way (the file rebuilt) — as does the web version without the native engine.
+// ================================================================
+let khzNeBusy = null;
+function khzNePlan(want) {
+  if (!khzOc.on || khzOc.failed || state._khzNeOff === state.docGen || !state.origDoc || !khzOc.eng || !khzOc.eng.n || khzOc.eng.n.failed) return null;
+  if (want.texts.size || (want.cuts && want.cuts.size) || (want.scans && want.scans.size)) return null;
+  const pages = {}, add = (n, e) => (pages[n] = pages[n] || []).push(e);
+  const r3 = v => Math.round(v * 1000) / 1000, R = M => M.map(r3);
+  const imOf = key => ((state.pageImages || {})[+key.split(':')[0]] || []).find(o => o.key === key);
+  const imBox = im => { const c = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => mApply(im.ctm, x, y)), xs = c.map(q => q[0]), ys = c.map(q => q[1]); return R([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]); };
+  for (const key of want.images) { const im = imOf(key); if (!im || !im.ctm) return null; add(+key.split(':')[0], { k: 'img', i: +key.split(':')[1], box: imBox(im), off: 1 }); }
+  for (const key of (want.imgIn || new Map()).keys()) {
+    const im = imOf(key), a = khzAnnImg(key); if (!im || !im.ctm || !a || a.uncrop) return null;
+    add(+key.split(':')[0], { k: 'img', i: +key.split(':')[1], box: imBox(im), D: R(mMul(mInv(im.ctm), khzImgPlacement(a))) });
+  }
+  // a drawing: where its points are, its colours and line width, and how many like it come before it on the page
+  const rgb = h => h && /^#[0-9a-f]{6}$/i.test(h) ? [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)) : null;
+  const boxOf = p => { const pts = (p.sub || []).flat(); if (!pts.length) return [p.box.x0, p.box.y0, p.box.x1, p.box.y1]; const xs = pts.map(q => q[0]), ys = pts.map(q => q[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; };
+  const sigOf = key => {
+    const n = +key.split(':')[0], list = (state.pagePaths && state.pagePaths[n]) || [], k = list.findIndex(p => p.key === key); if (k < 0) return null;
+    const p = list[k], box = boxOf(p), sw = p.stroke ? (p.sw || 0) : 0;
+    const like = q => !!q.stroke === !!p.stroke && !!q.fill === !!p.fill && q.stroke === p.stroke && q.fill === p.fill && Math.abs((q.stroke ? (q.sw || 0) : 0) - sw) <= 0.15 * sw + 0.15 && boxOf(q).every((v, i) => Math.abs(v - box[i]) <= 0.5);
+    let rank = 0; for (let j = 0; j < k; j++) if (like(list[j])) rank++;
+    return { n, e: { k: 'path', box: R(box), sw: r3(sw), stroke: p.stroke ? rgb(p.stroke) : null, fill: p.fill ? rgb(p.fill) : null, rank } };
+  };
+  for (const key of (want.paths || [])) { const s = sigOf(key); if (!s) return null; add(s.n, { ...s.e, off: 1 }); }
+  for (const key of (want.pathIn || new Map()).keys()) {
+    const s = sigOf(key), a = state.annotations.find(x => x.type === 'page-path' && x.pathKey === key);
+    if (!s || !a || a.style) return null;
+    add(s.n, { ...s.e, D: R(vpFullT(a)) });
+  }
+  return pages;
+}
+async function khzNeSync() {
+  while (khzNeBusy) await khzNeBusy;
+  if (!state.pageImages || !state.pdfDoc) return true;
+  const want = wantedHidden(), plan = khzNePlan(want);
+  if (!plan) { if (state.khzNE) { state._khzNeDrop = Object.keys(state.khzNE.pages).map(Number); state.khzNE = null; state.contentKey = null; } return false; }
+  const key = JSON.stringify(plan);
+  if (state.khzNE && state.khzNE.key === key && state.khzNE.doc === state.origDoc && state.pdfDoc === state.origDoc) { state.displayApplied = want; return true; }
+  khzNeBusy = (async () => {
+    const gen = state.docGen, prev = (state.khzNE && state.khzNE.pages) || {};
+    const ver = {}; Object.keys(plan).forEach(n => { let h = 5381; const t = JSON.stringify(plan[n]); for (let i = 0; i < t.length; i++) h = ((h * 33) ^ t.charCodeAt(i)) >>> 0; ver[n] = h.toString(36); });   // (in each page's drawing key: renderKey)
+    state.khzNE = { doc: state.origDoc, pages: plan, key, ver };
+    state.contentKey = 'ne:' + key;   // (the old way, if it's needed again, starts from scratch)
+    const changed = new Set();
+    Object.keys({ ...prev, ...plan }).map(Number).forEach(n => { if (JSON.stringify(prev[n] || []) !== JSON.stringify(plan[n] || [])) changed.add(n); });
+    // a rebuilt copy is on screen (the old way, earlier): back to the file as it was opened, every page drawn again
+    if (state.pdfDoc !== state.origDoc) {
+      const old = state.pdfDoc, pages = {};
+      for (const n of Object.keys(state.pages).map(Number)) pages[n] = await state.origDoc.getPage(n);
+      if (gen !== state.docGen) return;
+      state.pdfDoc = state.origDoc; state.nativeHidden = {}; syncNativeVisibility(true); applyFormStorage();
+      Object.keys(state.pages).map(Number).forEach(n => { state.pages[n].page = pages[n]; changed.add(n); });
+      setTimeout(() => { try { old.destroy(); } catch (e) {} }, 2000);
+    }
+    const renders = [];
+    changed.forEach(n => { const ps = state.pages[n]; if (!ps) return; ps.renderedKey = null; ps.renderingKey = null; if (ps.visible) renders.push(renderCanvas(ps, renderKey(ps))); if (typeof khzPvForget === 'function') khzPvForget(n); });
+    await Promise.all(renders);
+    if (gen !== state.docGen) return;
+    state.displayApplied = want;
+    changed.forEach(n => renderPageAnnots(n));
+    renderAllAnnots();
+  })().catch(e => console.warn('Edit PDF in memory', e)).finally(() => { khzNeBusy = null; });
+  await khzNeBusy;
+  return true;
+}
 async function syncContent() {
   if (!state.pageImages || !state.pdfDoc || typeof PDFLib === 'undefined') return;
   await khzAfterPaint();
+  if (await khzNeSync()) return;
+  await khzSyncIdle();
   if (!state.pageImages || !state.pdfDoc) return;
   const want = wantedHidden();
   const key = [...want.images].sort().join(',') + '|' + [...want.texts].sort().join(',') + '|' + [...(want.cuts || [])].sort().join(',') + '|' + [...(want.paths || [])].sort().join(',') + (want.scans && want.scans.size ? '|' + [...want.scans].sort().join(',') : '') + (want.pathIn && want.pathIn.size ? '|' + [...want.pathIn].map(([k, v]) => k + '=' + v).sort().join(',') : '') + (want.imgIn && want.imgIn.size ? '|i' + [...want.imgIn].map(([k, v]) => k + '=' + v).sort().join(',') : '');
@@ -7280,6 +7448,7 @@ async function syncContent() {
       ii.forEach((v, k) => { if (ip.get(k) !== v) changed.add(pageOfImg(k)); }); ip.forEach((v, k) => { if (ii.get(k) !== v) changed.add(pageOfImg(k)); }); }
     (want.scans || new Set()).forEach(k => { if (!(prev.scans || new Set()).has(k)) changed.add(+k.split('|')[0]); });
     (prev.scans || new Set()).forEach(k => { if (!(want.scans || new Set()).has(k)) changed.add(+k.split('|')[0]); });
+    (state._khzNeDrop || []).forEach(n => changed.add(n)); state._khzNeDrop = null; state.khzNE = null;
     const old = state.pdfDoc;
     const pages = {};
     for (const n of Object.keys(state.pages).map(Number)) pages[n] = await pdf.getPage(n);
@@ -9318,7 +9487,7 @@ function clearFind() {
 }
 
 async function pageTextIndex(n) {
-  const tc = await getTextContent(n);
+  const tc = await khzWordsText(n);
   let str = '';
   const map = [];
   tc.items.forEach((it, idx) => {
@@ -9354,7 +9523,7 @@ async function searchDocument(query, caseSensitive, wholeWord) {
 
 // Returns rectangles (viewport coords) for one match
 async function matchRects(m, vp) {
-  const tc = await getTextContent(m.n);
+  const tc = await khzWordsText(m.n);
   return m.segs.map(sg => {
     const it = tc.items[sg.idx];
     const tx = pdfjsLib.Util.transform(vp.transform, it.transform);
@@ -9619,7 +9788,7 @@ function khzMergeSameFields(ctx, refs) {
       const ft = ftOf(r), same = byName.get(nm) || [];
       const i0 = ft === '/Sig' ? -1 : same.findIndex(x => ftOf(x) === ft);   // one of the same kind to share with
       if (!same.length || i0 < 0) {
-        if (same.length) { let k = 1; while (taken.has(nm + '#' + k)) k++; d.set(N('T'), L.PDFHexString.fromText(nm + '#' + k)); taken.add(nm + '#' + k); }   // can't share a value: a new name
+        if (same.length) { let k = 1; while (taken.has(nm + '#' + k)) k++; d.set(N('T'), L.PDFHexString.fromText(nm + '#' + k)); taken.add(nm + '#' + k);  }   // can't share a value: a new name
         same.push(r); byName.set(nm, same); out.push(r); continue;
       }
       const first = same[i0], tr = asParent(first), or = asParent(r);
@@ -9631,7 +9800,7 @@ function khzMergeSameFields(ctx, refs) {
     if (parentRef) out.forEach(r => { const d = ctx.lookup(r); if (d instanceof L.PDFDict && d.get(N('T'))) d.set(N('Parent'), parentRef); });
     return out;
   };
-  return merge(refs, null);
+  try { return merge(refs, null); } finally { if (typeof khzFormIdxDrop === 'function') khzFormIdxDrop(); }   // (fields renamed or regrouped: app309's name lists made again)
 }
 // Pages copied into a new file lose the document-level form directory; rebuild it so fields stay real fields.
 function rebuildAcroForm(out, sources) {
@@ -10927,7 +11096,7 @@ async function importFormFields() {
     });
   }
   state.hasForm = count > 0;
-  Object.keys(state.pages).forEach(n => renderFormLayer(+n));
+  refreshFormLayers();
   // (the "contains fillable form fields" notice is shown by loadBytes, only when a file is opened)
   return count;
 }
@@ -10984,26 +11153,53 @@ const khzFfFam = daFont => /^Ti|times|serif/i.test(daFont || '') && !/sans/i.tes
 const KHZ_FF_OC_DY = { sans: fs => 0.25 + 0.081 * fs, serif: fs => 0.74 + 0.01 * fs, mono: fs => 0.07 + 0.045 * fs };
 function khzFfOcDrawn(el) { const w = el.closest && el.closest('.page-wrapper'); return !!(w && [...w.querySelectorAll('canvas')].some(c => c._khzDraw && /^Overclock/.test(c._khzDraw.engine))); }
 // a page's drawing finished (app188): its fields' typing boxes line up with the engine that drew it
-function khzFfRefit(n) { const ps = state.pages[n]; if (ps && ps.wrapper) ps.wrapper.querySelectorAll('.form-layer .ff').forEach(el => { if (el._khzFit) el._khzFit(); }); }
-function khzFfLook(el, f, s) {
-  if (!el.isConnected) return;
+function khzFfRefit(n) { const ps = state.pages[n]; if (ps && ps.wrapper) ps.wrapper.querySelectorAll('.form-layer .ff').forEach(el => { if (el._khzPlan) khzFfFitSoon(el); else if (el._khzFit) el._khzFit(); }); }
+// (2402, Brandon's developer report: 1.5 s of a zoom went here) every typing box measured its own font and looked
+// through its page's pictures, one box after another, each change making the browser lay the page out again before the
+// next box's measuring. Now the boxes drawn or redrawn together are measured first and changed after, once per frame
+// (khzFfFitSoon); a page's engine is looked up once per page and a box's font once until its font changes.
+// khzFfLookPlan reads; it returns the style changes. khzFfLook (typing: right away) does both.
+function khzFfLookPlan(el, f, s, ctx) {
+  if (!el.isConnected) return null;
   const Wpt = (parseFloat(el.style.width) || el.offsetWidth) / s, Hpt = (parseFloat(el.style.height) || el.offsetHeight) / s;
-  const cs = getComputedStyle(el), M = khzFfMetrics(cs.fontFamily);
-  const oc = !f.multiLine && khzFfOcDrawn(el), own = oc && typeof khzOcOwnLook === 'function' && khzOcOwnLook(f);
-  el.style.paddingLeft = (oc && !own ? 0.5 : 2) * s + 'px'; el.style.paddingRight = 2 * s + 'px';
+  const fk = el.style.fontFamily + '|' + el.style.fontWeight + '|' + el.style.fontStyle;
+  if (!el._khzCs || el._khzCs.k !== fk) { const c = getComputedStyle(el); el._khzCs = { k: fk, fontFamily: c.fontFamily, fontWeight: c.fontWeight, fontStyle: c.fontStyle }; }
+  const cs = el._khzCs, M = khzFfMetrics(cs.fontFamily);
+  let oc = false;
+  if (!f.multiLine) {
+    const w = el.closest && el.closest('.page-wrapper');
+    if (ctx && w) { if (!ctx.oc.has(w)) ctx.oc.set(w, khzFfOcDrawn(el)); oc = ctx.oc.get(w); } else oc = khzFfOcDrawn(el);
+  }
+  const own = oc && typeof khzOcOwnLook === 'function' && khzOcOwnLook(f);
+  const out = { paddingLeft: (oc && !own ? 0.5 : 2) * s + 'px', paddingRight: 2 * s + 'px' };
   const auto = !f.fontSize && !el.classList.contains('ff-js-size');
   let fs = parseFloat(el.style.fontSize) || 12 * s;
-  if (auto) { fs = khzFfAutoPt(Wpt, Hpt, el.value, f.multiLine, khzFfTw(cs.fontFamily, cs.fontWeight, cs.fontStyle)) * s || fs; el.style.fontSize = fs + 'px'; }
+  if (auto) { fs = khzFfAutoPt(Wpt, Hpt, el.value, f.multiLine, khzFfTw(cs.fontFamily, cs.fontWeight, cs.fontStyle)) * s || fs; out.fontSize = fs + 'px'; }
   if (f.multiLine) {
-    el.style.lineHeight = '1.35';
-    const lay = () => { const v = Math.max(0, Math.min(Math.floor((Hpt - fs / s) / 2), 1)) * s;
-      el.style.paddingTop = Math.max(0, v + fs - ((1.35 - (M.A + M.D)) / 2 + M.A) * fs) + 'px'; el.style.paddingBottom = '0px'; };
-    lay();
+    out.lineHeight = '1.35';
+    const v = Math.max(0, Math.min(Math.floor((Hpt - fs / s) / 2), 1)) * s;
+    out.paddingTop = Math.max(0, v + fs - ((1.35 - (M.A + M.D)) / 2 + M.A) * fs) + 'px'; out.paddingBottom = '0px';
   } else {
-    const d = ((own ? 2 * KHZ_AP_BASE_C[M.kind] : M.pa - M.pd) - (M.A - M.D)) / 2 * fs + (oc && !own ? KHZ_FF_OC_DY[M.kind](fs / s) * s : 0);   // how far the page's baseline sits below the box's own centred one
-    el.style.paddingTop = Math.max(0, 2 * d) + 'px'; el.style.paddingBottom = Math.max(0, -2 * d) + 'px';
-    el.style.lineHeight = 'normal';
+    const d = ((own ? 2 * KHZ_AP_BASE_C[M.kind] : M.pa - M.pd) - (M.A - M.D)) / 2 * fs + (oc && !own ? KHZ_FF_OC_DY[M.kind](fs / s) * s : 0);   // how far the page's baseline sits below the box's own
+    out.paddingTop = Math.max(0, 2 * d) + 'px'; out.paddingBottom = Math.max(0, -2 * d) + 'px';
+    out.lineHeight = 'normal';
   }
+  return out;
+}
+function khzFfLookApply(el, out) { if (!out) return; for (const k in out) if (el.style[k] !== out[k]) el.style[k] = out[k]; }
+function khzFfLook(el, f, s) { khzFfLookApply(el, khzFfLookPlan(el, f, s, null)); }
+// boxes to fit in the next frame: all measured, then all changed
+const khzFfFitQ = new Set(); let khzFfFitRaf = 0;
+function khzFfFitSoon(el) {
+  if (!el._khzPlan) { if (el._khzFit) el._khzFit(); return; }
+  khzFfFitQ.add(el);
+  if (!khzFfFitRaf) khzFfFitRaf = requestAnimationFrame(() => {
+    khzFfFitRaf = 0;
+    const list = [...khzFfFitQ]; khzFfFitQ.clear();
+    const ctx = { oc: new Map() };
+    const plans = list.map(el => { try { return el._khzPlan ? el._khzPlan(ctx) : null; } catch (e) { return null; } });
+    list.forEach((el, i) => khzFfLookApply(el, plans[i]));
+  });
 }
 
 function fieldRectView(ps, f) {
@@ -11041,7 +11237,8 @@ function renderFormLayer(n) {
       // same size, same 2-pt side margin, same baseline. Font Size Auto shrinks while you type so it all fits, then grows back.
       if (!f.comb) {
         el._khzFit = () => khzFfLook(el, f, ps.vp.scale);
-        requestAnimationFrame(() => el._khzFit && el._khzFit());
+        el._khzPlan = ctx => khzFfLookPlan(el, f, ps.vp.scale, ctx);
+        khzFfFitSoon(el);
       }
       el.addEventListener('blur', () => { el.classList.remove('editing'); setFieldValue(f.name, el.value); });
       el.addEventListener('keydown', e => { if (e.key === 'Enter' && !f.multiLine) { e.preventDefault(); el.blur(); } if (e.key === 'Escape') { el.value = state.formValues[f.name] || ''; el.blur(); } });
@@ -11224,18 +11421,16 @@ async function startPrepareForm() {
     }));
   }
   let added = 0;
-  if ($('form-detect').value === 'auto') {
-    showLoading(true, 'Detecting form fields…');
-    for (let n = 1; n <= state.totalPages; n++) { try { added += await detectFormFields(n); } catch (e) { console.warn('detect', e); } }
-    showLoading(false);
-  }
-  activateToolGroup('prepare');
-  setActiveTool('select');
-  renderAllAnnots();
-  updateFormLayerMode();
-  const total = state.annotations.filter(a => a.type === 'form-field').length;
-  toast(added ? `Found ${added} new field(s). Adjust them, then click "Close Form Editing".` : total ? `${total} field(s). Add, move or edit fields, then click "Close Form Editing".` : 'No fields detected — pick a field type on the toolbar and click or drag on the page.');
-  pushHistory();
+  if ($('form-detect').value === 'auto') added = await ffDetectAll();
+  try {
+    activateToolGroup('prepare');
+    setActiveTool('select');
+    renderAllAnnots();
+    updateFormLayerMode();
+    const total = state.annotations.filter(a => a.type === 'form-field').length;
+    toast(added ? `Found ${added} new field(s). Adjust them, then click "Close Form Editing".` : total ? `${total} field(s). Add, move or edit fields, then click "Close Form Editing".` : 'No fields detected — pick a field type on the toolbar and click or drag on the page.');
+    pushHistory();
+  } finally { const p = khzPassNow(); if (p) p.close(); }
 }
 
 async function closePrepareForm() {
@@ -11330,14 +11525,25 @@ async function detectFormFields(n) {
           : Math.abs(p[0] - q[0]) < 0.3 && Math.abs(p[1] - q[1]) > b.h * 0.8 && Math.abs(p[0] - (i === 3 ? b.x + b.w : b.x)) < 1.3));
         if (b.w >= 7 && b.w <= 20 && Math.abs(b.w - b.h) < 1.5 && axis && onFrame && sides && segs.length <= 24) { boxes.push(b); return; }
       }
+      // (2402, Brandon's Acrobat video of the 516-page cookbook: Acrobat leaves a recipe's Ingredients and TIP boxes
+      // alone) the edges of a drawn shape — a box with rounded corners, a filled panel — are its outline, not fill-in
+      // lines. A filled shape with straight sides only is a box (an empty one the height of a line becomes a field)
+      const curved = ops.some(op => op === OPS.curveTo || op === OPS.curveTo2 || op === OPS.curveTo3);
+      const bb = pts.length ? bboxOf(pts) : null;
+      if (bb && bb.w > 2 && bb.h > 2 && (curved || !STROKES.has(paint))) {
+        if (!curved && segs.length >= 3 && segs.every(([p, q]) => Math.abs(p[0] - q[0]) < 0.3 || Math.abs(p[1] - q[1]) < 0.3)) boxes.push(bb);
+        return;
+      }
       if (!light) segs.forEach(sg => lines.push(sg));
     }
   });
   // a scanned page (one picture): read it and find its printed lines and boxes in the picture (app208), like Acrobat
-  if (typeof khzIsScanPage === 'function' && await khzIsScanPage(pg, vp1, ol)) {
-    showLoading(true, `Reading scanned page ${n} of ${state.totalPages}…`);
+  const scanned = typeof khzIsScanPage === 'function' && await khzIsScanPage(pg, vp1, ol);
+  if (scanned) {
+    const pass = typeof khzPassNow === 'function' && khzPassNow();   // (inside Page Pass: its panel shows the page)
+    if (pass) pass.set(n); else showLoading(true, `Reading scanned page ${n} of ${state.totalPages}…`);
     try { const S = await khzScanSources(n, vp1, !texts.length); texts.push(...S.texts); lines.push(...S.lines); boxes.push(...S.boxes); } catch (e) { console.warn('form fields: scanned page', e); }
-    showLoading(true, 'Detecting form fields…');
+    if (!pass) showLoading(true, 'Detecting form fields…');
   }
   // horizontal "fill-in" lines
   const hl = lines.filter(([a, b]) => Math.abs(a[1] - b[1]) < 0.6 && Math.abs(a[0] - b[0]) > 30)
@@ -11345,6 +11551,8 @@ async function detectFormFields(n) {
     .sort((p, q) => p.y - q.y || p.x1 - q.x1);
   const merged = [];
   hl.forEach(l => { const m = merged.find(o => Math.abs(o.y - l.y) < 0.8 && l.x1 <= o.x2 + 2 && l.x2 >= o.x1 - 2); if (m) { m.x1 = Math.min(m.x1, l.x1); m.x2 = Math.max(m.x2, l.x2); } else merged.push({ ...l }); });
+  // the print on a line's own row, left or right of it ("Name: ______", "______ who is")
+  const rowPrintOf = (l, r) => { const L = texts.filter(t => t.str.trim() && Math.abs(t.base - l.y) < t.fh * 0.6 && (t.x + t.w <= r.x + 4 || t.x >= r.x + r.w - 4)); return L.length ? L : null; };
   merged.forEach(l => {
     const h = 14;
     const r = { x: l.x1 + 1, y: l.y - h, w: l.x2 - l.x1 - 2, h: h - 0.8 };
@@ -11357,6 +11565,12 @@ async function detectFormFields(n) {
       // "______ who is" line under "Acknowledged before me by means of…"): the field fills the room between
       // that print and the line, like Acrobat; text written on the line itself means it isn't a blank
       if (onIt.some(t => t.base > l.y - h * 0.45)) return;   // text already sits on it (heading underline / printed value)
+      // (2402) print closer above it than its own size is that line's content: a rule under a row of values
+      // ("PREP 10 min · COOK 10 min…") or between the rows of a table, not a blank to write on (Acrobat leaves them)
+      // (only for a line with nothing printed on its own row: a fill-in line inside a sentence — "______ who is" under
+      // "Acknowledged before me by means of…", lines 13 pt apart — has print beside it and is kept, whatever size the
+      // reading of a scan gives the print above; Brandon's Punta Gorda C of C on the desktop app lost it)
+      if (!rowPrintOf(l, r) && onIt.some(t => t.str.trim() && t.base <= l.y + 0.5 && l.y - t.base < t.fh)) return;
       const top = Math.max(r.y, ...onIt.map(t => t.base - t.fh * 0.3));   // (up over the print's descenders — a scan's words end at their descenders — like Acrobat's field)
       if (l.y - top < 7) return;
       r.y = top; r.h = l.y - top - 0.8;
@@ -11366,7 +11580,21 @@ async function detectFormFields(n) {
       const row = texts.filter(t => Math.abs(t.base - l.y) < 8 && t.str.replace(/[^A-Za-z0-9]/g, '').length >= 2).map(t => t.fh).sort((a, b) => a - b);
       ffFitUnder(texts, r, null, r.h, ffAutoH(row.length ? row[row.length >> 1] : 10));
     }
-    cands.push({ kind: 'text', r, label: labelFor(texts, r), fill: true });
+    // (2402) a line drawn above the baseline of the print beside it (a contents page's dotted leader between a name and
+    // its page number) is on that row: the field covers the row, down to the print's baseline, as Acrobat's does —
+    // it stood on the leader, half a row up over the entry above
+    // (named from where it was found, on the leader)
+    const label = labelFor(texts, r);
+    // (only a line clearly above that baseline — a leader at the letters' middle, 0.22 of their size up on the cookbook's
+    // contents; a fill-in line on a scan has its label's baseline on it, give or take a point, and stays where it is:
+    // Brandon's Punta Gorda C of C)
+    const onRow = rowPrintOf(l, r);
+    // (not on a scanned page: its reading puts the print's baseline only within a point or two of where it is, so a
+    // fill-in line there can't be told from a leader above the baseline — on Brandon's PC a few C of C fields were
+    // moved below their lines)
+    const beside = scanned ? [] : (onRow || []).filter(t => t.base - l.y >= t.fh * 0.15);
+    if (beside.length) { const b = Math.max(...beside.map(t => t.base + t.fh * 0.2)); r.y += b - (r.y + r.h); }
+    cands.push({ kind: 'text', r, label, fill: true, rowPrint: !!onRow });
   });
   // empty boxes the height of a line of text → text fields
   boxes.filter(b => b.h >= 10 && b.h <= 40 && b.w > 40 && b.w < vp1.width * 0.97).forEach(b => {
@@ -11431,6 +11659,33 @@ async function detectFormFields(n) {
       reg.forEach(c => { if (c.r.h > H) { const bot = c.r.y + c.r.h; c.r.h = H; c.r.y = bot - H; } });
     }
   }
+  // (2402, like Acrobat) a stack of evenly spaced blank lines under one heading ("MY NOTES" and six lines) are all named
+  // from it, numbered from the top: MY NOTES 1, MY NOTES 2 … (the lines under the first have no print of their own)
+  {
+    const F = cands.filter(c => c.fill && c.kind === 'text').sort((a, b) => a.r.y - b.r.y);
+    for (let i = 0; i < F.length; i++) {
+      const g = [F[i]];
+      for (let j = i + 1; j < F.length; j++) {
+        const p = g[g.length - 1], c = F[j], gap = c.r.y - p.r.y;
+        if (Math.abs(c.r.x - p.r.x) > 3 || Math.abs(c.r.w - p.r.w) > 6 || gap <= 0 || gap > 60) break;
+        if (g.length > 1 && Math.abs(gap - (g[1].r.y - g[0].r.y)) > 2) break;
+        g.push(c);
+      }
+      if (g.length < 2) continue;
+      // (2402, Brandon: "acrobat made the text boxes taller") each field of the stack fills its row, from just under the
+      // line above to just over its own (Acrobat's video: 24 pt apart → 22.6 pt fields); the top one as tall, but not
+      // up over the print above it (its heading)
+      const bots = g.map(c => c.r.y + c.r.h), sp = (bots[bots.length - 1] - bots[0]) / (g.length - 1), H = sp - 1.4;
+      if (H > 4 && g.every(c => !c.rowPrint)) g.forEach((c, k) => {   // (blank writing lines only: lines with their own label on the row — "Work Comp Certificate: ____" — keep their size)
+        let top = bots[k] - H;
+        if (k === 0) texts.forEach(t => { if (t.x < c.r.x + c.r.w && t.x + t.w > c.r.x && t.base <= bots[0] && t.base > top - t.fh) top = Math.max(top, t.base + t.fh * 0.25); });
+        if (bots[k] - top > c.r.h) { c.r.y = top; c.r.h = bots[k] - top; }
+      });
+      const L = cleanLabel(g[0].label);
+      if (L && g.slice(1).every(c => !cleanLabel(c.label))) g.forEach((c, k) => { c.label = L + ' ' + (k + 1); c.sep = '_'; });
+      i += g.length - 1;
+    }
+  }
   // add (skip duplicates / existing fields)
   let added = 0;
   const placed = existing.slice();
@@ -11438,7 +11693,7 @@ async function detectFormFields(n) {
     if (c.r.w < 6 || c.r.h < 5) return;
     if (placed.some(p => overlap(p, c.r) > 0.3)) return;
     placed.push(c.r);
-    const name = uniqueFieldName(cleanLabel(c.label) || (c.kind === 'checkbox' ? 'Check Box' : 'Text'));
+    const name = uniqueFieldName(cleanLabel(c.label) || (c.kind === 'checkbox' ? 'Check Box' : 'Text'), c.sep);
     state.annotations.push({ id: uid('fld'), page: n, type: 'form-field', kind: c.kind, name, untouched: false,
       pts: toPdfPts({ vp: vp1 }, [[c.r.x, c.r.y], [c.r.x + c.r.w, c.r.y + c.r.h]]), fontSize: 0, exportValue: 'Yes' });
     added++;
@@ -11449,8 +11704,14 @@ async function detectFormFields(n) {
 // underscores after a label starts where it really starts on the page
 function ffMeasurer(fontName) {
   const c = ffMeasurer.cv || (ffMeasurer.cv = document.createElement('canvas').getContext('2d'));
-  let ok = false;
-  try { if (fontName && document.fonts && document.fonts.check('100px "' + fontName + '"')) { c.font = '100px "' + fontName + '", sans-serif'; ok = [...document.fonts].some(f => f.family.replace(/"/g, '') === fontName && f.status === 'loaded'); } } catch (e) {}
+  // (whether the font is loaded: asked once per font while detection runs — going through every loaded font for each
+  // piece of text was ~2 s of a 516-page document)
+  let ok = ffMeasurer.ok && ffMeasurer.ok.get(fontName);
+  if (ok === undefined) {
+    ok = false;
+    try { if (fontName && document.fonts && document.fonts.check('100px "' + fontName + '"')) { c.font = '100px "' + fontName + '", sans-serif'; ok = [...document.fonts].some(f => f.family.replace(/"/g, '') === fontName && f.status === 'loaded'); } } catch (e) {}
+    if (ffMeasurer.ok) ffMeasurer.ok.set(fontName, ok);
+  }
   return ok ? (str => { c.font = '100px "' + fontName + '", sans-serif'; return c.measureText(str).width; }) : (str => textWidth(str, 100));
 }
 function labelFor(texts, r, rightSide) {
@@ -11510,12 +11771,29 @@ function ffLabelAt(texts, t, at, len, r) {
   return 'undefined';
 }
 function cleanLabel(s) { return String(s || '').replace(/\uFFFD/g, '').replace(/[\uE000-\uF8FF]/g, '').replace(/[_:;*#.]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60); }
-function uniqueFieldName(base) {
+// the names fields use already. While detection runs (it only adds fields) one list is kept and added to, and each
+// numbered name goes on from the last number it gave, instead of every new field going through every field again
+let ffNameRun = null;
+function ffUsedNames() {
+  if (ffNameRun) return ffNameRun.used;
   const used = new Set(state.annotations.filter(a => a.type === 'form-field').map(a => a.name));
   Object.values(state.formFields || {}).flat().forEach(f => used.add(f.name));
-  if (!used.has(base)) return base;
-  let i = 2; while (used.has(`${base} ${i}`)) i++;
-  return `${base} ${i}`;
+  return used;
+}
+// the first free name base + i + suffix (i from `from`)
+function ffFreeName(base, from, suffix, sep) {
+  const used = ffUsedNames(), key = base + '\u0000' + sep + suffix;
+  let i = Math.max(from, (ffNameRun && ffNameRun.next.get(key)) || from);
+  while (used.has(base + sep + i + suffix)) i++;
+  if (ffNameRun) { ffNameRun.next.set(key, i + 1); used.add(base + sep + i + suffix); }
+  return base + sep + i + suffix;
+}
+// (sep: how a second field of that name is told apart — "Name 2", or "MY NOTES 1_2" for a numbered one, as Acrobat
+// adds _ and a number to its numbered names)
+function uniqueFieldName(base, sep) {
+  const used = ffUsedNames();
+  if (!used.has(base)) { if (ffNameRun) used.add(base); return base; }
+  return ffFreeName(base, 2, '', sep || ' ');
 }
 
 // ---------- drawing ----------
@@ -11647,8 +11925,10 @@ function writeFormFieldChanges(doc) {
         if (parts.length) { const [node, nodeRef] = form.findOrCreateNonTerminals(parts); dict.set(N('Parent'), nodeRef); node.addField(ref); }
         else { dict.delete(N('Parent')); form.acroForm.addField(ref); }
       } catch (e) { console.warn('rename field', a.name, e); }
+      khzFormIdxDrop(form);
     } else if (a.name !== a.origName && !a.origName.includes('.')) {
       try { f.acroField.setPartialName(a.name); } catch (e) { f.acroField.dict.set(L.PDFName.of('T'), L.PDFHexString.fromText(a.name)); }
+      khzFormIdxDrop(form);
     }
   });
   // new fields
@@ -11733,6 +12013,7 @@ function ffSplitWidget(doc, form, f, w, name) {
     else form.acroForm.addField(wref);
     name = nm;
   }
+  khzFormIdxDrop(form);   // (a box became a field of its own, or joined another: app309's list of names made again)
   try { return form.getField(name); } catch (e) { return null; }
 }
 function uniqueIn(form, name) {
@@ -11751,12 +12032,31 @@ function renameOnState(cb, value) {
   } catch (e) {}
 }
 
+// every page, one after another (Start and Identify Form Fields), shown like Acrobat's Page Pass (Brandon's video
+// 2026-11-25): the page stays in view, a panel at the bottom right of the document reads "Page Pass: page 598 of 1047"
+// over a bar, and its × stops the pass (the fields found until then are kept). The window keeps being drawn between
+// pages: a 516-page cookbook kept it frozen for 8 s here, minutes on a slow PC
+async function ffDetectAll() {
+  let added = 0, t = performance.now();
+  const N = state.totalPages;
+  ffNameRun = { used: ffUsedNames(), next: new Map() };
+  ffMeasurer.ok = new Map();
+  const pass = khzPagePass(N);
+  try {
+    for (let n = 1; n <= N && !pass.cancelled; n++) {
+      pass.set(n);
+      try { added += await detectFormFields(n); } catch (e) { console.warn('detect', e); }
+      if (performance.now() - t > 60) { await new Promise(r => setTimeout(r, 0)); t = performance.now(); }
+    }
+  } catch (e) { pass.close(); throw e; }
+  finally { ffNameRun = null; ffMeasurer.ok = null; }
+  // the fields found are put together and shown: "Finalize the document" until the caller is done (khzPassNow().close())
+  pass.finalize(); await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+  return added;
+}
 async function redetectFields() {
-  showLoading(true, 'Detecting form fields…');
-  let added = 0;
-  for (let n = 1; n <= state.totalPages; n++) { try { added += await detectFormFields(n); } catch (e) {} }
-  showLoading(false);
-  renderAllAnnots(); pushHistory();
+  const added = await ffDetectAll();
+  try { renderAllAnnots(); pushHistory(); } finally { const p = khzPassNow(); if (p) p.close(); }
   toast(added ? `Added ${added} field(s).` : 'No new fields found.');
 }
 
@@ -13648,11 +13948,21 @@ document.querySelector('#menu-bar .menu-dropdown').addEventListener('mouseenter'
 // ================================================================
 //  ZOOM like Acrobat: 1% – 6400%, preset steps, editable zoom box
 // ================================================================
-const ZOOM_PRESETS = [0.0833, 0.125, 0.25, 0.3333, 0.5, 0.6667, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64];
+// (2402, Brandon's Acrobat video: Ctrl+wheel goes on down to 6.25% and 1%)
+const ZOOM_PRESETS = [0.01, 0.0625, 0.0833, 0.125, 0.25, 0.3333, 0.5, 0.6667, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64];
 const ZOOM_MENU = [0.0833, 0.125, 0.25, 0.3333, 0.5, 0.6667, 0.75, 1, 1.25, 1.5, 2, 4, 8, 16, 24, 32, 64];
 const fmtZoom = s => { const p = s / khzZR() * 100; return (Math.abs(p - Math.round(p)) < 0.005 ? Math.round(p) : +p.toFixed(2)) + '%'; };
-zoomIn = function (anchor) { const R = khzZR(), n = ZOOM_PRESETS.find(z => z * R > state.scale * 1.001); setZoom((n || 64) * R, anchor); };
-zoomOut = function (anchor) { const R = khzZR(), n = [...ZOOM_PRESETS].reverse().find(z => z * R < state.scale / 1.001); setZoom((n || 0.01) * R, anchor); };
+// the zoom k stops up (k > 0) or down (k < 0) the list from `scale`
+function khzZoomStep(scale, k) {
+  const R = khzZR(); let s = scale;
+  for (let i = 0; i < Math.abs(k); i++) {
+    if (k > 0) { const n = ZOOM_PRESETS.find(z => z * R > s * 1.001); s = (n || 64) * R; }
+    else { const n = [...ZOOM_PRESETS].reverse().find(z => z * R < s / 1.001); s = (n || 0.01) * R; }
+  }
+  return s;
+}
+zoomIn = function (anchor) { setZoom(khzZoomStep(state.scale, 1), anchor); };
+zoomOut = function (anchor) { setZoom(khzZoomStep(state.scale, -1), anchor); };
 function fitHeight() {
   if (!state.pdfDoc) return;
   const ps = state.pages[state.currentPage], vp = ps.page.getViewport({ scale: 1, rotation: effRot(ps.n) });
@@ -17619,7 +17929,7 @@ loadBytes = async function (bytes, name, opts) {
     try { await analyzeSignatures(copy); } catch (e) { console.warn('signature check failed', e); state.digitalSigs = []; }
     renderSigBar();
     if ((state.digitalSigs || []).length) {
-      Object.keys(state.pages).forEach(n => renderFormLayer(+n));
+      refreshFormLayers();
       if (state.leftPanelMode === 'signatures') loadLeftPanel('signatures');
     }
   }
@@ -18021,7 +18331,7 @@ function spellTargets() {
   Object.keys(state.formFields || {}).map(Number).sort((x, y) => x - y).forEach(n => (state.formFields[n] || []).forEach(f => {
     if (f.type !== 'text' || f.readOnly || T.some(t => t.field === f.name)) return;
     if (typeof state.formValues[f.name] !== 'string' || !state.formValues[f.name]) return;
-    T.push({ label: 'Form field “' + f.name + '”', page: n, field: f.name, get: () => state.formValues[f.name] || '', set: t => { state.formValues[f.name] = t; Object.keys(state.pages).forEach(p => renderFormLayer(+p)); } });
+    T.push({ label: 'Form field “' + f.name + '”', page: n, field: f.name, get: () => state.formValues[f.name] || '', set: t => { state.formValues[f.name] = t; refreshFormLayers(); } });
   }));
   return T;
 }
@@ -18901,7 +19211,7 @@ async function readSelection() {
   await readText(txt);
 }
 async function pageText(n) {
-  const tc = await getTextContent(n);
+  const tc = await khzWordsText(n);
   return tc.items.map(i => i.str + (i.hasEOL ? '\n' : '')).join(' ').replace(/[ \t]+/g, ' ').trim();
 }
 async function readAloud(toEnd) {
@@ -19956,7 +20266,7 @@ function khzToolLearn(k) {
 //  HELP MENU like Acrobat: tool help (F1), help & tutorials, About, plug-ins (components),
 //  account (local identity), system report, repair, updates, what's new
 // ================================================================
-const APP_BUILD = (window.khzDesktop && window.khzDesktop.version) || '2026.11.2401';
+const APP_BUILD = (window.khzDesktop && window.khzDesktop.version) || '2026.11.2402';
 const APP_WHERE = window.khzDesktop && window.khzDesktop.isDesktop ? (window.khzDesktop.platform === 'darwin' ? 'Mac app' : 'Windows app') : 'runs in your web browser';
 const TOOL_NAMES = { edit: 'Edit PDF', comment: 'Comment', 'fill-sign': 'Fill & Sign', measure: 'Measure', protect: 'Protect', organize: 'Organize Pages', export: 'Export PDF', prepare: 'Prepare Form' };
 function currentToolName() { return (state.pdfDoc && TOOL_NAMES[state.activeToolGroup]) || (state.pdfDoc ? 'Viewing PDFs' : 'Home'); }
@@ -20284,6 +20594,7 @@ async function checkForUpdates() {
 // ---------- See What's New ----------
 // what each recent version changed (newest first); the update notification's "What's new" opens at its version
 const WN_BUILDS = [
+  ['2026.11.2402', ['Prepare Form no longer freezes on big documents. On a 516-page cookbook where it found 5,584 fields, the first change after Start (and Close) locked the app for over two minutes; it now takes a few seconds.', 'Finding the fields is about four times faster, and the window keeps being drawn while it runs.', 'Clicking, moving and deleting fields stays quick however many fields there are, and only the pages on screen are drawn again after a change.', 'Finding the fields shows Acrobat\u2019s Page Pass panel at the bottom right (\u201cPage Pass: page 120 of 516\u201d, then \u201cFinalize the document\u201d); its \u00d7 stops it and keeps the fields found so far.', 'Close Form Editing, and opening a big form, draw the fields of the pages on screen first and the rest as you scroll to them (the cookbook\u2019s Close: 11 s \u2192 4.5 s).', 'Going back into Prepare Form on a big form opens at once (the cookbook: 107 s \u2192 1.4 s); every part of the app finds a form\u2019s fields by name without going through all of them.', 'Field detection like Acrobat: the edges of boxes and panels, rules under a row of values and lines between table rows are no longer taken for fill-in lines; a stack of writing lines under a heading becomes \u201cMY NOTES 1\u201d, \u201cMY NOTES 2\u201d \u2026 with each field filling its row; a contents page\u2019s fields sit on their row.', 'Zooming a long document is smoother: each step lines up only the pages near the screen instead of all of them; with Overclock, the pages you\u2019re looking at are drawn first.', 'Developer report: a stall of 200 ms or more now says what code ran.', 'Pages with form fields are drawn by two Overclock WebAssembly engines at once instead of one, so a page zoomed in or scrolled to doesn\u2019t wait behind the others; the developer report says how long a drawing waited and how long it took.', 'Zooming a page with many form fields is smoother: the typing boxes are all measured first and changed after, once per frame.', 'Ctrl + wheel zooms like Acrobat: every notch counts, so turning the wheel fast goes from 100% to 6400% in a moment (notches that come in together are zoomed at once); it zooms out on down to 6.25% and 1%.', 'Mouse wheel scrolling like Acrobat: each notch moves the pages 48 px (Windows\u2019 lines to scroll \u00d7 16 px), at once, at any zoom \u2014 measured on Acrobat; it moved about five times as far before (Preferences \u203a Page Display \u203a Mouse Wheel keeps Normal and Faster).', 'Edit PDF: while a picture or drawing is dragged, the green line-up guides follow the see-through box to where it\u2019s going (they stayed where it started).', 'Edit PDF zoomed in: a picture being dragged no longer stays behind at its start (the sharp part drawn over a zoomed-in page still had it).', 'Edit PDF: a line with a word in another colour and a bracket after it \u2014 \u201c(2705 54th St W)\u201d \u2014 is one text box again: the closing bracket isn\u2019t a box of its own and no space is put after the opening one.', 'Edit PDF: an edited text box is saved marked as one piece, so it opens again as the same single box \u2014 colours, bold words and all \u2014 instead of one box per colour.', 'Edit PDF on a file you opened before: a text box with a word in another colour or in bold keeps it when you click in, type or drag — the Format panel shows its own colour (the whole box turned plain black). Search still uses Fast Find’s saved copy, so it stays quick.', 'Mac: KHZ PDF Tauri opened from outside Applications (Downloads, an unzipped copy, the kit folder) offers to move itself there — macOS lets it install its updates only from Applications. Move to Applications copies it in (or uses the one already there if it’s the same version or newer), asks about unsaved documents, and opens it from Applications; Not now and Don’t ask again. If macOS refuses, Show in Finder so you can drag it in.', 'Edit PDF: text in another colour or font that touches the rest of its line is the same line, like Acrobat — “Tank Isometrics” over “(14645 Tropical D)” with the address in red bold is one box again (it was two); a word split into two pieces (“o” + “nline”) and a label with its value (“SCALE: NTS UNLESS NOTED”) are one line.', 'Comments and text boxes made in Acrobat whose lines are separate paragraphs (the Site Plan’s tank notes) are single-spaced like Acrobat: a line break at the end of each paragraph no longer adds a blank line, so the text stays in its box when you click in and out.', 'Edit PDF on documents with many pictures (AOG Isometric Templates, 18 pages of 7–9 pictures): a picture can be moved at once — “Preparing image…” no longer stays up for about a minute. A page whose pictures were being got ready was let go of to save memory halfway through, and each picture was waited for 8 s.', 'Edit PDF: a picture has Acrobat’s 8 handles — the corners keep its proportions, the sides stretch it one way — and while you resize it a small yellow label by the pointer shows its size (“Width: 2.237 in / Height: 1.674 in”), like Acrobat.', 'Edit PDF: no pause when you let go of a picture you moved or sized on a big file — the page is rebuilt once you’ve stopped for a moment (1.2 s), and what you moved is shown in its place meanwhile.', 'Edit PDF in the desktop app works like Acrobat\u2019s: a picture or drawing you move, size, turn or delete is changed in the page engine\u2019s own copy of the page and only that page is drawn again \u2014 the file isn\u2019t rebuilt for each move (that held the app for about half a second on a big file, and the old spot stayed until then). Entering Edit PDF doesn\u2019t rebuild the file either. Edited page text still rebuilds the file, as before.', 'The recovery copy of unsaved changes (Preferences \u203a Documents \u203a Save Settings) is made when you\u2019ve stopped for a moment (3 s), not in the middle of your work: on a big file it held the app for about half a second every 20 seconds.', 'Edit PDF: text over a picture stays over it while you move or size the picture, like Acrobat \u2014 \u201cNew generator 339,000 BTU\u201d on the generator drawing no longer disappears under the moving picture. The page engine draws the page without the picture and, separately, only what\u2019s drawn over it, and the moving picture goes between the two.', 'Fixed a crash (out of memory) on documents with many stamps or pictures after working a while: each undo step kept its own copy of every picture \u2014 with 24 stamps, 100 undo steps came to 3.4 GB. Pictures are now kept once and the undo steps name them (2.3 MB for the same 100 steps); Undo and Redo work as before. The developer report shows the undo history\u2019s size.']],
   ['2026.11.2401', ['A secured document shows it like Acrobat: a padlock at the top of the left bar opens Security Settings (\u201cThis document has an open password or a modify password.\u201d, Permission Details).', 'Document Properties \u203a Security lists each restriction the file actually sets (e.g. Page Extraction: Not Allowed), \u201cCan be Opened by\u201d from how the file is encrypted, and whether its metadata is encrypted.', 'Edit PDF\u2019s Restrict editing is ticked for a document that came secured; unticking it asks \u201cAre you sure you want to remove security from this document?\u201d and then for the Permissions Password, as in Acrobat.', 'Mac: Recognize Text reads with Tesseract built for the Mac itself (Apple M chip and Intel) instead of the WebAssembly copy \u2014 about twice as fast at reading, with the same words. Windows has had this since October.']],
   ['2026.11.2301', ['Edit PDF no longer freezes on a scanned or \u201cprinted to PDF\u201d document: getting scanned pages ready in the background pauses while Edit PDF prepares the pages, and stops when you choose Later.', 'The background getting-ready uses fewer of the computer\u2019s cores, so the app keeps answering while it works.', 'Recognize Text on pages whose letters are drawn shapes (such as files made with Microsoft Print to PDF): the words are left out of the page picture instead of rubbed out of it, so far fewer bits of old letters are left behind, lines under and around the words stay, and the page is ready sooner.']],
   ['2026.11.2001', ['Updates: when Restart now can\u2019t install the new version, the update panel says why, with Try again and the download page (it did nothing, so the click looked ignored). On a Mac that won\u2019t let the app replace itself, it says so and how to install the new version by hand. The reason is also written to the app\u2019s update log.']],
@@ -26799,7 +27110,7 @@ async function tcAccessibility() {
   if (!requireDoc()) return;
   showLoading(true, 'Checking accessibility…');
   const R = await dpRead(), V = { ...R.v, ...(state.docProps || {}) };
-  let scanned = 0; for (let n = 1; n <= state.totalPages; n++) { try { const tc = await getTextContent(n); if (tc.items.map(i => i.str).join('').replace(/\s/g, '').length < 20) scanned++; } catch (e) {} }
+  let scanned = 0; for (let n = 1; n <= state.totalPages; n++) { try { const tc = await khzWordsText(n); if (tc.items.map(i => i.str).join('').replace(/\s/g, '').length < 20) scanned++; } catch (e) {} }
   const fields = state.annotations.filter(a => a.type === 'form-field'), noTip = fields.filter(f => !(f.tooltip || f.tu || f.alt)).length;
   showLoading(false);
   const checks = [
@@ -26856,7 +27167,7 @@ async function tcIndex() {
   showLoading(true, 'Building the index…');
   const idx = new Map();
   for (let n = 1; n <= state.totalPages; n++) {
-    try { const tc = await getTextContent(n); (tc.items.map(i => i.str).join(' ').toLowerCase().match(/[a-z0-9][a-z0-9'’\-.]*[a-z0-9]|[a-z0-9]/g) || []).forEach(w => { let s = idx.get(w); if (!s) idx.set(w, s = new Map()); s.set(n, (s.get(n) || 0) + 1); }); } catch (e) {}
+    try { const tc = await khzWordsText(n); (tc.items.map(i => i.str).join(' ').toLowerCase().match(/[a-z0-9][a-z0-9'’\-.]*[a-z0-9]|[a-z0-9]/g) || []).forEach(w => { let s = idx.get(w); if (!s) idx.set(w, s = new Map()); s.set(n, (s.get(n) || 0) + 1); }); } catch (e) {}
   }
   showLoading(false);
   const ov = esDialog('tc-idx', 'Index', `<div class="tidx"><div class="es-note">${idx.size.toLocaleString()} different words indexed across ${state.totalPages} page(s). Type to search.</div>
@@ -31261,7 +31572,7 @@ loadBytes = async function (bytes, name, opts = {}) {
   } else if (state.ffStartAfterNew && !opts.keep) { state.ffStartAfterNew = false; setTimeout(() => ffBegin(false), 50); }
   return r;
 };
-async function pageHasText() { try { const tc = await getTextContent(1); return tc.items.some(i => i.str && i.str.trim()); } catch (e) { return true; } }
+async function pageHasText() { try { const tc = await khzWordsText(1); return tc.items.some(i => i.str && i.str.trim()); } catch (e) { return true; } }
 function ffBegin(detect) {
   const sel = $('form-detect'); if (sel) sel.value = detect ? 'auto' : 'manual';
   state.ffPreview = false;
@@ -31389,11 +31700,13 @@ function ffRenderPane() {
 function ffTreeHtml(alpha) {
   const fields = ffAll(); if (!fields.length && !state.totalPages) return '';
   let html = '';
+  // (the fields sorted by page once: going through every field for each page took 0.1 s a click with 5,584 fields)
+  const byPage = new Map(); fields.forEach(a => { const l = byPage.get(a.page); if (l) l.push(a); else byPage.set(a.page, [a]); });
+  const sel = new Set(ffSel().map(a => a.id));
   for (let n = 1; n <= state.totalPages; n++) {
-    let list = ffOnPage(n); if (!list.length && state.totalPages > 1) continue;
+    let list = byPage.get(n) || []; if (!list.length && state.totalPages > 1) continue;
     if (alpha) list = list.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     const open = !(state.ffTreeOpen && state.ffTreeOpen[n] === false);
-    const sel = new Set(ffSel().map(a => a.id));
     html += `<div class="ffp-pg" data-act="pg:${n}"><span class="ffp-chev">${list.length ? (open ? '▾' : '▸') : ''}</span>${ffIc('page', 15)}<span>Page ${n}</span></div>`;
     if (open) html += list.map((a, i) => `<div class="ffp-fld ${sel.has(a.id) ? 'on' : ''}" data-act="fld:${a.id}" title="${escapeHtml(a.tooltip || a.name)}">${ffIc(FF_ICON_OF[a.kind] || 'text', 15)}<span>${state.ffShowTabs && !alpha ? `<i class="ffp-tn">${i + 1}</i>` : ''}${escapeHtml(a.name)}${a.kind === 'radio' && a.exportValue ? ' <i class="ffp-ev">(' + escapeHtml(a.exportValue) + ')</i>' : ''}</span></div>`).join('');
   }
@@ -31533,9 +31846,7 @@ selectAnnot = function (id) { const r = _selectAnnotFF.apply(this, arguments); i
 function ffNextName(kind) {
   const base = { text: 'Text', checkbox: 'Check Box', radio: 'Group', dropdown: 'Dropdown', list: 'List Box', signature: 'Signature', button: 'Button', image: 'Image', date: 'Date', barcode: 'Barcode' }[kind] || 'Field';
   const suffix = kind === 'image' ? '_af_image' : kind === 'date' ? '_af_date' : '';
-  const used = new Set(ffAll().map(a => a.name)); Object.values(state.formFields || {}).flat().forEach(f => used.add(f.name));
-  let i = 1; while (used.has(base + i + suffix)) i++;
-  return base + i + suffix;
+  return ffFreeName(base, 1, suffix, '');
 }
 function ffDefaults() { try { return JSON.parse(localStorage.getItem('khz-ff-defaults') || '{}'); } catch (e) { return {}; } }
 function ffMakeDefault(a) {
@@ -33139,8 +33450,14 @@ async function mxMergeGuests(n) {
     const gBase = gIt[0].base, gx0 = Math.min(...gIt.map(i => i.x)), gx1 = Math.max(...gIt.map(i => i.x + i.w));
     for (const H of tbs()) {
       if (H === G || !state.annotations.includes(G)) continue;
-      const h = vb(H); if (gx0 < h.x - 2 || gx1 > h.x + h.w + 2 || g.y + g.h < h.y || g.y > h.y + h.h) continue;
+      const h = vb(H); if (g.y + g.h < h.y || g.y > h.y + h.h) continue;
       const hIt = itemsOf(H); if (!hIt) continue;
+      // (2402, Brandon's "Tank Isometrics (2705 54th St W)": the closing bracket sticks out past the box, so it stayed a box of
+      // its own) a guest that carries the host's line on, right where it ends, is taken in too, and the box grows to hold it
+      const onLine = hIt.filter(it => Math.abs(it.base - gBase) < 0.45 * Math.max(it.fh, G.fontSize));
+      const lineEnd = onLine.length ? Math.max(...onLine.map(it => it.x + it.w)) : -Infinity;
+      const carries = onLine.length && gx0 >= lineEnd - 1 && gx0 - lineEnd <= 0.3 * G.fontSize;
+      if (!carries && (gx0 < h.x - 2 || gx1 > h.x + h.w + 2)) continue;
       // the host line on the guest's baseline
       const line = hIt.filter(it => Math.abs(it.base - gBase) < 0.45 * Math.max(it.fh, G.fontSize)).sort((p, q) => p.x - q.x);
       if (!line.length) continue;
@@ -33180,6 +33497,19 @@ async function mxMergeGuests(n) {
       hi.ops = [...new Set(hi.ops.concat(gi.ops))].sort((p, q) => p - q); H.ops = hi.ops.slice();
       state.textBlockIndex.splice(state.textBlockIndex.indexOf(gi), 1);
       H.text = text; H.origText = text; H.runs = hasOverrides(runs) ? runs : null;
+      // the host's piece list takes the guest's in (a later guest further along the line finds it there), and the box
+      // grows to hold a guest past its end
+      const bH = blocks.find(x => same(x.pts, H.origPts)), bG = blocks.find(x => same(x.pts, G.origPts));
+      if (bH && bG && bH !== bG) bH.idxs = bH.idxs.concat(bG.idxs);
+      if (gx1 > h.x + h.w) {
+        const q = [...H.origPts, ...G.origPts].map(p => vp1.convertToViewportPoint(p[0], p[1])), bb = bboxOf(q);
+        const np = [vp1.convertToPdfPoint(bb.x, bb.y), vp1.convertToPdfPoint(bb.x + bb.w, bb.y + bb.h)];
+        // (the corners in the order the host had them: same rotation of the page, same reading)
+        const o = H.origPts.map(p => vp1.convertToViewportPoint(p[0], p[1]));
+        const pts = o[0][0] <= o[1][0] ? np : [np[1], np[0]];
+        const fix = P => (P.length === 2 ? pts.map(p => p.slice()) : P);
+        H.pts = fix(H.pts); H.origPts = fix(H.origPts); if (hi.origPts) hi.origPts = fix(hi.origPts); if (bH) bH.pts = fix(bH.pts);
+      }
       state.annotations.splice(state.annotations.indexOf(G), 1);
       break;
     }
@@ -33845,7 +34175,7 @@ showPreferences = function (cat) {
       + F('Messages from/to KHZ PDF', `${C('genMessages', 'Show me messages when I launch KHZ PDF', true)}${row('Send crash reports (System restart required):', S('genCrash', ['Ask Every Time', 'Always Send', 'Never Send'], 'Ask Every Time', 120))}${C('genTrouble', 'Enable troubleshooting', false)}`)
       + F('Application Startup', `<div class="pf2-r">${C('genCertPlugins', 'Use only certified plug-ins', false)}<span style="margin-left:40px">Currently in Certified Mode: &nbsp;Yes</span></div>${B('Select As Default PDF Handler', 'defHandler')}${C('genTellDefault', 'Tell me if KHZ PDF is not my default PDF application', true)}`),
     'Page Display': () => F('Default Layout and Zoom', `<div class="pf2-r"><label>Page Layout:</label>${S('defaultLayout', [['auto', 'Automatic'], ['single', 'Single Page'], ['scroll', 'Single Page Continuous'], ['two', 'Two-Up'], ['twoscroll', 'Two-Up Continuous']], 'auto', 156)}<label style="margin-left:24px">Zoom:</label>${S('defaultZoom', [['fitpage', 'Automatic'], ['fitwidth', 'Fit Width'], ['fitheight', 'Fit Height'], ['0.5', '50%'], ['0.75', '75%'], ['1', '100%'], ['1.25', '125%'], ['1.5', '150%'], ['2', '200%'], ['4', '400%']], 'fitpage', 170)}</div>`)
-      + F('Mouse Wheel', `<div class="pf2-r"><label>Scrolling:</label>${S('wheelScroll', [['acrobat', 'Like Acrobat (2.5× a step)'], ['faster', 'Faster (4× a step)'], ['normal', 'Normal (browser step)']], 'acrobat', 220)}</div>`)
+      + F('Mouse Wheel', `<div class="pf2-r"><label>Scrolling:</label>${S('wheelScroll', [['acrobat', 'Like Acrobat (Windows lines × 16 px)'], ['faster', 'Faster (4× a step)'], ['normal', 'Normal (browser step)']], 'acrobat', 220)}</div>`)
       + F('Resolution', `<div class="pf2-r">${R('pdRes', 'system', `Use system setting: &nbsp; ${khzSystemPpi()} &nbsp;pixels/inch`, 'system')}<span style="width:30px"></span>${R('pdRes', 'custom', 'Custom resolution:', 'system')}${N('pdResCustom', 110, 72, 300, 48)}<span>pixels/inch</span></div>`)
       + F('Rendering', `${row('Smooth Text:', S('pdSmoothText', ['For Laptop/LCD screens', 'For Monitor', 'None'], 'For Laptop/LCD screens', 160))}${cols(C('pdSmoothLine', 'Smooth line art', true) + C('pdThinLines', 'Enhance thin lines', true), C('pdSmoothImg', 'Smooth images', true) + C('pdCache', 'Use page cache', true))}${window.khzDesktop ? C('pdGpu', 'Use 2D GPU acceleration (takes effect when KHZ PDF restarts)', true) : ''}`)
       + F('Page Content and Information', `${cols(C('pdLargeImg', 'Show large images', true) + C('pdBoxes', 'Show art, trim, &amp; bleed boxes', false) + C('pdLogical', 'Use logical page numbers', true), C('pdSmoothZoom', 'Use smooth zooming', false) + C('pdTransGrid', 'Show transparency grid', false) + C('pdShowSize', 'Always show document page size', false))}
@@ -34179,17 +34509,24 @@ loadBytes = async function (bytes, name, opts) {
 };
 // auto-recovery: on/off and how often (Documents › Save Settings)
 let pf2LastRec = Date.now();
+let pf2LastAct = 0;
+['pointerdown', 'pointerup', 'keydown', 'wheel'].forEach(t => window.addEventListener(t, () => { pf2LastAct = performance.now(); }, { capture: true, passive: true }));
 const _recSaveNowPF2 = recSaveNow;
 recSaveNow = async function (force) {
   if (!force) {
     if (getPref('autoSave', true) === false) return;
     const every = Math.max(10, Math.min(600, +getPref('autoSaveSecs', 20) || 20)) * 1000;
     if (Date.now() - pf2LastRec < every - 500) return;
+    // (2402) only once you've stopped for a moment: making the copy writes out the whole file, which held the app for
+    // about half a second on a 57 MB file, every 20 s while you worked. Now it waits for 3 s with no click, key or
+    // wheel (1 s if the last copy is over 5 minutes old) and no drag. Closing or hiding the app still makes it at once.
+    const quiet = performance.now() - pf2LastAct, old = Date.now() - pf2LastRec > 300000;
+    if (state.drag || quiet < (old ? 1000 : 3000)) return;
   }
   pf2LastRec = Date.now();
   return _recSaveNowPF2.apply(this, arguments);
 };
-setInterval(() => recSaveNow(false), 5000);
+setInterval(() => recSaveNow(false), 1000);   // (checked every second, so a quiet moment isn't missed)
 // Read Out Loud: volume, voice, pitch, words per minute (Reading)
 if ('speechSynthesis' in window) {
   const _speak = speechSynthesis.speak.bind(speechSynthesis);
@@ -38535,7 +38872,7 @@ function afRecalc() {
   } finally { afCalcBusy = false; }
 }
 const _importFormFieldsAF = importFormFields;
-importFormFields = async function () { const r = await _importFormFieldsAF.apply(this, arguments); await ffLoadActions(); Object.keys(state.pages).forEach(n => renderFormLayer(+n)); return r; };
+importFormFields = async function () { const r = await _importFormFieldsAF.apply(this, arguments); await ffLoadActions(); refreshFormLayers(); return r; };
 function afRefreshEls(name) {
   const refresh = () => document.querySelectorAll(`.form-layer .ff[data-name="${CSS.escape(name)}"]`).forEach(el => { if ('value' in el && el.tagName !== 'SELECT' && document.activeElement !== el && !el._khzKeys) el.value = afShown(name); });
   refresh(); setTimeout(refresh, 0);
@@ -39372,7 +39709,7 @@ hitTest = function (n, vx, vy) {
 // ---- E4: an undo step is only recorded when something actually changed (one Ctrl+Z undoes one change) ----
 const _pushHistoryDUP = pushHistory;
 pushHistory = function () {
-  const snap = JSON.stringify(state.annotations);
+  const snap = khzSnap(state.annotations);
   if (state.history && state.historyIndex >= 0 && state.history[state.historyIndex] === snap && state.historyIndex === state.history.length - 1 && (typeof khzSideState !== 'function' || !state.historyX || state.historyX[state.historyIndex] === undefined || state.historyX[state.historyIndex] === khzSideState())) { if (arguments[0] !== false) markDirty(); renderCommentList(); return; }
   return _pushHistoryDUP.apply(this, arguments);
 };
@@ -39402,7 +39739,7 @@ let khzDocRestoring = false;
 const _loadBytesDU = loadBytes;
 loadBytes = async function (bytes, name, opts = {}) {
   if (opts && opts.keep && !opts._tabRestore && !khzDocRestoring && state.pdfDoc && state.fileBytes) {
-    state.docUndo.push({ bytes: state.fileBytes, name: state.fileName, annotations: JSON.stringify(state.annotations), history: state.history.slice(), historyIndex: state.historyIndex, historyX: (state.historyX || []).slice(), page: state.currentPage, side: khzSideState() });
+    state.docUndo.push({ bytes: state.fileBytes, name: state.fileName, annotations: khzSnap(state.annotations), history: state.history.slice(), historyIndex: state.historyIndex, historyX: (state.historyX || []).slice(), page: state.currentPage, side: khzSideState() });
     if (state.docUndo.length > 15) state.docUndo.shift();
     state.docRedo = [];
   } else if (!(opts && opts.keep)) { if (!khzDocRestoring) { state.docUndo = []; state.docRedo = []; } }
@@ -39410,10 +39747,10 @@ loadBytes = async function (bytes, name, opts = {}) {
 };
 async function khzDocSwap(from, to) {
   const e = from.pop(); if (!e) return false;
-  to.push({ bytes: state.fileBytes, name: state.fileName, annotations: JSON.stringify(state.annotations), history: state.history.slice(), historyIndex: state.historyIndex, historyX: (state.historyX || []).slice(), page: state.currentPage, side: khzSideState() });
+  to.push({ bytes: state.fileBytes, name: state.fileName, annotations: khzSnap(state.annotations), history: state.history.slice(), historyIndex: state.historyIndex, historyX: (state.historyX || []).slice(), page: state.currentPage, side: khzSideState() });
   khzDocRestoring = true;
   try {
-    await loadBytes(e.bytes, e.name, { keep: true, annotations: JSON.parse(e.annotations), page: e.page });
+    await loadBytes(e.bytes, e.name, { keep: true, annotations: khzUnsnap(e.annotations), page: e.page });
     state.history = e.history; state.historyIndex = e.historyIndex; state.historyX = e.historyX;
     const o = JSON.parse(e.side); state.watermark = o.wm; state.headerFooter = o.hf; state.background = o.bg;
     renderVisiblePages(); renderAllAnnots(); renderCommentList(); markDirty();
@@ -39637,7 +39974,7 @@ function khzRedactSelection() {
   made.forEach(a => { a.color = khzRdDefaults().fill; delete a.width; if (!a.text) a.text = txt; });
   if (made.length) {
     // the undo step markupFromSelection recorded is this mark as it ends up
-    if (state.history && state.historyIndex >= 0) state.history[state.historyIndex] = JSON.stringify(state.annotations);
+    if (state.history && state.historyIndex >= 0) state.history[state.historyIndex] = khzSnap(state.annotations);
     renderAllAnnots(); renderCommentList && renderCommentList(); toast('Marked for redaction. Use Apply in Redact to remove it for good.');
   }
   return made.length;
@@ -41180,7 +41517,7 @@ importFormFields = async function () {
       const list = await ps.origPage.getAnnotations({ intent: 'display' });
       list.forEach(d => { if (d.fieldName && d.defaultAppearanceData && d.defaultAppearanceData.fontName) state.ffDaFont[d.fieldName] = d.defaultAppearanceData.fontName; });
     }
-    Object.keys(state.pages).forEach(n => renderFormLayer(+n));
+    refreshFormLayers();
   } catch (e) {}
   return r;
 };
@@ -41191,7 +41528,7 @@ renderFormLayer = function (n) {
   ps.wrapper.querySelectorAll('.form-layer .ff[data-name]').forEach(el => {
     const f = state.ffDaFont[el.dataset.name]; if (!f) return;
     const face = typeof khzFfFaceForKey === 'function' && khzFfFaceForKey(f);   // a computer font (app232): typed in that very face
-    if (face) { el.style.fontFamily = face.css + ', sans-serif'; el.style.fontWeight = face.weight || 400; el.style.fontStyle = face.italic ? 'italic' : 'normal'; if (el._khzFit) el._khzFit(); return; }
+    if (face) { el.style.fontFamily = face.css + ', sans-serif'; el.style.fontWeight = face.weight || 400; el.style.fontStyle = face.italic ? 'italic' : 'normal'; khzFfFitSoon(el); return; }
     const fam = /^Ti|times|serif/i.test(f) && !/sans/i.test(f) ? '"Times New Roman", Times, serif' : /^Co|cour|mono/i.test(f) ? '"Courier New", Courier, monospace' : '';
     if (fam) el.style.fontFamily = fam;
   });
@@ -41614,6 +41951,10 @@ function khzEndOfTextObject(content, from) {   // just after the ET that closes 
     try { return await _dp.apply(this, arguments); } finally { lp.pushOperators(L.PDFOperator.of('EMC')); }
   };
 }
+// (2402, Brandon: "shouldn't this have saved it like that in the first place?") each edited text box's drawing is marked
+// as one piece (/KHZBox_<id> BMC … EMC): read back, its pieces — a red address between black brackets, a bold word in a
+// plain line — are one box again (app2c getTextBlocks), not as many boxes as it has colours. Other readers skip the mark.
+function khzBoxMark(id, body) { return `/KHZBox_${String(id).replace(/[^A-Za-z0-9_.-]/g, '')} BMC\n${body}\nEMC`; }
 function khzReorderText(doc) {
   if (!doc || !doc._khzTB) return;
   const L = PDFLib, N = L.PDFName.of, ctx = doc.context;
@@ -41627,7 +41968,7 @@ function khzReorderText(doc) {
     const segs = {};
     const out = texts.map(t => {
       if (t == null || !/BMC/.test(t)) return t;
-      return t.replace(/\/KhzTB_([^\s\/]+)\s+BMC\b([\s\S]*?)\bEMC\b/g, (m, id, body) => { if (texts.some(x => x && x.includes(`/KhzTB_${id} MP`))) { segs[id] = (segs[id] || '') + body; return ''; } return body; });
+      return t.replace(/\/KhzTB_([^\s\/]+)\s+BMC\b([\s\S]*?)\bEMC\b/g, (m, id, body) => { if (texts.some(x => x && x.includes(`/KhzTB_${id} MP`))) { segs[id] = (segs[id] || '') + body; return ''; } return khzBoxMark(id, body); });
     });
     // 2) put it at its old place, undoing the page's own transformation there
     const fin = out.map(t => {
@@ -41639,7 +41980,7 @@ function khzReorderText(doc) {
         let rep = '';
         if (seg) {
           const st = khzScanCtm(t, h.at);
-          if (st) { const I = mInv(st.M); rep = `\nq ${I.map(v => fmtNum(v)).join(' ')} cm 0 Tc 0 Tw 100 Tz 0 Tr 0 Ts 0 TL\n${seg}\nQ\n`; delete segs[h.id]; }
+          if (st) { const I = mInv(st.M); rep = `\nq ${I.map(v => fmtNum(v)).join(' ')} cm 0 Tc 0 Tw 100 Tz 0 Tr 0 Ts 0 TL\n${khzBoxMark(h.id, seg)}\nQ\n`; delete segs[h.id]; }
         }
         s = s.slice(0, h.at) + (rep || '\n') + s.slice(h.at + h.len);
       }
@@ -41647,7 +41988,7 @@ function khzReorderText(doc) {
     });
     // anything that couldn't be placed goes back where it was drawn
     const left = Object.entries(segs);
-    if (left.length) fin[fin.length - 1] = (fin[fin.length - 1] || '') + '\n' + left.map(([, b]) => b).join('\n');
+    if (left.length) fin[fin.length - 1] = (fin[fin.length - 1] || '') + '\n' + left.map(([id, b]) => khzBoxMark(id, b)).join('\n');
     const newRefs = fin.map((t, i) => t === texts[i] && t != null ? refs[i] : t == null ? refs[i] : ctx.register(ctx.flateStream(latin1ToBytes(t))));
     lp.node.set(N('Contents'), ctx.obj(newRefs));
   });
@@ -41959,7 +42300,7 @@ function khzWrapBlock(a) {
             if (!state.annotations.includes(a) || a.wrap) return;
             remapText(a, reflowJoin(a.text, a)); a.wrap = true;
             renderPageAnnots(a.page);
-            if (state.history && state.historyIndex >= 0) state.history[state.historyIndex] = JSON.stringify(state.annotations);
+            if (state.history && state.historyIndex >= 0) state.history[state.historyIndex] = khzSnap(state.annotations);
           }, 60);
         };
         setTimeout(w, 120);
@@ -43585,7 +43926,7 @@ function khzWizDropAnnots(doc, test) {
     const keep = an.asArray().filter(r => { const a = ctx.lookup(r); if (!(a instanceof L.PDFDict)) return false; const st = String(a.get(N('Subtype'))); if (st === '/Popup') { const par = a.lookup(N('Parent')); return !(par instanceof L.PDFDict && test(String(par.get(N('Subtype'))))); } return !test(st); });
     p.node.set(N('Annots'), ctx.obj(keep)); });
 }
-async function pageHasTextAll() { for (let n = 1; n <= state.totalPages; n++) { try { const tc = await getTextContent(n); if (tc.items.map(i => i.str).join('').replace(/\s/g, '').length < 20) return false; } catch (e) { return false; } } return true; }
+async function pageHasTextAll() { for (let n = 1; n <= state.totalPages; n++) { try { const tc = await khzWordsText(n); if (tc.items.map(i => i.str).join('').replace(/\s/g, '').length < 20) return false; } catch (e) { return false; } } return true; }
 const KHZ_WIZ_DEFAULT = [
   { id: 'w_archive', name: 'Archive Documents', desc: 'Make a long-term archive copy: clean out scripts and attachments, then convert to PDF/A-2b.', steps: [{ k: 'js' }, { k: 'pdfa' }] },
   { id: 'w_dist', name: 'Prepare for Distribution', desc: 'Remove metadata, scripts, attachments and comments, then add a watermark of your choice.', steps: [{ k: 'meta' }, { k: 'js' }, { k: 'attach' }, { k: 'comments' }, { k: 'p_wm' }] },
@@ -44607,9 +44948,11 @@ function khzCssColor(c) {
 }
 function khzRgb01(c) { const s = khzCssColor(c); if (!s) return null; return s.match(/\d+/g).map(v => +v / 255); }
 function khzJsWidgetProps(name, wid) { const S = (state.khzJsState || {})[name]; if (!S) return null; return Object.assign({}, S.p, wid && S.w ? S.w[wid] : null); }
-function khzJsDecorate() {
+// (root: one page's fields, when that page's fields are drawn — every page's fields for each page drawn was ~10 s
+// when a 516-page document with 5,584 fields opened, 2402)
+function khzJsDecorate(root) {
   const S = state.khzJsState || {}, init = state.khzWidgetInit || {};
-  document.querySelectorAll('.form-layer .ff[data-name]').forEach(el => {
+  (root || document).querySelectorAll('.form-layer .ff[data-name]').forEach(el => {
     const name = el.dataset.name, wid = el.dataset.wid, s = S[name], i0 = wid && init[wid];
     if (!s && !i0) return;
     const P = Object.assign({}, s && s.p, s && wid && s.w ? s.w[wid] : null);
@@ -44631,7 +44974,7 @@ function khzJsDecorate() {
       if (full.textSize > 0) el.style.fontSize = Math.max(4, full.textSize * sc) + 'px';
       if (full.textFont) el.style.fontFamily = /^Times/i.test(full.textFont) ? '"Times New Roman", Times, serif' : /^Cour/i.test(full.textFont) ? '"Courier New", Courier, monospace' : /^Symbol|^Zapf/i.test(full.textFont) ? '' : 'Helvetica, Arial, sans-serif';
       if (full.alignment) el.style.textAlign = full.alignment;
-      if (el._khzFit) el._khzFit();
+      khzFfFitSoon(el);
     }
     const bc = khzCssColor(full.strokeColor), lw = full.lineWidth == null ? 1 : +full.lineWidth;
     el.style.border = el.style.borderBottom = '';
@@ -44867,7 +45210,7 @@ async function khzLoadWords() {
       if (state.khzJsHas) khzAddHiddenFields(); else state.khzWidgetInit = {};
       khzJsReset(ds.filter(Boolean));
       await khzLoadWords();
-      Object.keys(state.pages).forEach(n => renderFormLayer(+n));
+      refreshFormLayers();
       if (khzJsEnabled() && state.khzJsHas) {
         khzJsEnqueue(async () => { const res = await khzJsCall({ op: 'formatAll' }); if (res && !res.stopped) await khzJsApplyResult(res, { load: true }); });
         if (ds.open) setTimeout(() => khzRunJS(ds.open, { ev: 'Open', evType: 'Doc', quiet: true }), 800);
@@ -44902,7 +45245,7 @@ async function khzLoadWords() {
         layer.appendChild(el);
       });
     }
-    khzJsDecorate();
+    khzJsDecorate(ps.wrapper);
     return r;
   };
 }
@@ -45620,7 +45963,7 @@ async function khzReadTabs() {
 }
 {
   const _iff = importFormFields;
-  importFormFields = async function () { const r = await _iff.apply(this, arguments); if (state.hasForm) { await khzReadTabs(); Object.keys(state.pages).forEach(n => renderFormLayer(+n)); } return r; };
+  importFormFields = async function () { const r = await _iff.apply(this, arguments); if (state.hasForm) { await khzReadTabs(); refreshFormLayers(); } return r; };
   const _rfl = renderFormLayer;
   renderFormLayer = function (n) {
     const r = _rfl.apply(this, arguments);
@@ -46455,13 +46798,21 @@ async function khzOcrConflicts(o) {
 //  comment marks (strikethrough, underline…) are drawn exactly, so at some zoom levels a strike-through
 //  looked a little high or low on the text. Nudging each page onto whole screen pixels keeps them together.
 // ================================================================
+// (2402, Brandon's developer report: each zoom step measured where all 1,047 pages of the cookbook were — 331 ms in all)
+// the pages on or near the screen: the ones the page watcher marks as within 600 px of it, and (while the watcher hasn't
+// caught up after a zoom or a jump) the pages around the current one
+function khzNearPages() {
+  const out = [], cur = state.currentPage || 1;
+  for (const k in (state.pages || {})) { const ps = state.pages[k]; if (ps && ps.wrapper && (ps.visible || Math.abs(ps.n - cur) <= 4)) out.push(ps); }
+  return out;
+}
 let khzSnapRaf = 0;
 function khzSnapPages() {
   cancelAnimationFrame(khzSnapRaf);
   khzSnapRaf = requestAnimationFrame(() => {
     if (!state.pages) return;
     const dpr = window.devicePixelRatio || 1, area = $('canvas-area'), ar = area && area.getBoundingClientRect();
-    const list = Object.values(state.pages).filter(ps => ps && ps.wrapper && ps.wrapper.isConnected);
+    const list = khzNearPages().filter(ps => ps.wrapper.isConnected);
     // read everything first, then write
     const reads = list.map(ps => {
       const old = ps._snap || [0, 0], r = ps.wrapper.getBoundingClientRect();
@@ -47637,7 +47988,7 @@ async function khzImportLinks() {
     added++;
   });
   if (added) {
-    if (state.history && state.history.length === 1 && state.historyIndex === 0) { try { state.history[0] = JSON.stringify(state.annotations); } catch (e) {} }
+    if (state.history && state.history.length === 1 && state.historyIndex === 0) { try { state.history[0] = khzSnap(state.annotations); } catch (e) {} }
     syncNativeVisibility(); renderAllAnnots();
   }
 }
@@ -50432,7 +50783,7 @@ if (typeof getTextBlocks === 'function') {
           if (B1 === B2 || Math.abs(B1.fh - B2.fh) > 0.05 * B1.fh || B1.family !== B2.family) continue;
           const ls = linesOf(B1); if (ls.length < 2) continue;
           const li = ls.findIndex(L => Math.abs(L.y - L2.y) < 0.3 * B1.fh); if (li < 0) continue;
-          const L = ls[li], gap = L2.x0 - L.x1; if (gap < 0 || gap > 2.5 * B1.fh) continue;
+          const L = ls[li], gap = L2.x0 - L.x1; if (gap < 0.15 * B1.fh || gap > 2.5 * B1.fh) continue;   // (2402: text touching the line's end — "(" then a red address — isn't a justified line's split-off end: it has no word gap; mxMergeGuests joins it, with its own colour)
           const others = ls.filter((_, k) => k !== li && k !== ls.length - 1).map(l => l.x1); if (!others.length) continue;
           const tol = Math.max(1.2, B1.fh * 0.12); if (others.some(x => Math.abs(x - L2.x1) > tol)) continue;
           const tl = String(B1.text).split('\n'); if (tl.length !== ls.length) continue;
@@ -51386,6 +51737,14 @@ function khzCatchUp(ps) {
 {
   const _rl = relayoutAll;
   relayoutAll = function () { khzRelayout = true; try { return _rl.apply(this, arguments); } finally { khzRelayout = false; } };
+  // every page's markups drawn again (Prepare Form's thousands of found fields, Undo, Hide All…): the pages on screen
+  // now, the rest when you get to them — the same as after a zoom. A 516-page document took 2.4 s each time
+  const _raa = renderAllAnnots;
+  renderAllAnnots = function () { const was = khzRelayout; khzRelayout = true; try { return _raa.apply(this, arguments); } finally { khzRelayout = was; } };
+  // every page's form fields drawn again (a form opened or saved and reopened, its scripts' first pass, signatures
+  // checked, …): the same — the 5,584 fields of a 516-page document were ~5 s each time, Acrobat 2.5 s for all of Close.
+  // A field's value, look and formatted text are kept in state, so a page drawn later shows them as they are then
+  refreshFormLayers = function () { const was = khzRelayout; khzRelayout = true; try { Object.keys(state.pages).forEach(p => renderFormLayer(+p)); } finally { khzRelayout = was; } };
   const _sz = setZoom;
   setZoom = function () { khzZoomAt = performance.now(); return _sz.apply(this, arguments); };
   const _rvp = renderVisiblePages;
@@ -51427,6 +51786,8 @@ const KHZ_PV = 640;
 const khzPv = new WeakMap();          // page (PDF engine object) -> { c, key, at }
 let khzPvCount = 0;
 const khzPvKey = ps => String(renderKey(ps)).split('|').slice(1).join('|');   // everything but the zoom
+// (2402) a page changed in memory (Edit PDF, app2e khzNeSync): its kept preview is made again
+function khzPvForget(n) { const ps = state.pages && state.pages[n]; if (ps && ps.page) khzPv.delete(ps.page); }
 function khzPvGet(ps) { const p = ps && ps.page && khzPv.get(ps.page); return p && p.key === khzPvKey(ps) ? p : null; }
 function khzPvStore(ps, src, key) {
   if (!src || !src.width || !src.height || !ps.page) return;
@@ -51690,15 +52051,21 @@ function khzZcGet(ps, key) { const e = khzZc.find(x => x.ps === ps && x.page ===
   // a wheel notch (lines, or whole steps of 50+ px); trackpads send many small steps — those are left alone. A trackpad
   // swipe also has big whole-number steps in its middle, so nothing counts as a notch within 0.4 s of a small step.
   let lastSmooth = -1e9;
-  window.addEventListener('wheel', e => { if (e.deltaMode === 0 && (e.deltaX || Math.abs(e.deltaY) < 50 || Math.abs(e.deltaY - Math.round(e.deltaY)) >= 0.01)) lastSmooth = performance.now(); }, { capture: true, passive: true });
+  window.addEventListener('wheel', e => { if (e.deltaMode === 0 && (e.deltaX || Math.abs(e.deltaY) < 50 || Math.abs(e.deltaY - Math.round(e.deltaY)) >= 0.01)) { lastSmooth = performance.now(); if (typeof hold !== 'undefined' && hold.on) hold.sync(); } }, { capture: true, passive: true });
   const notchOf = e => !(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) && e.deltaY && Math.abs(e.deltaX) <= Math.abs(e.deltaY) && performance.now() - lastSmooth > 400 &&
     (e.deltaMode === 1 || (e.deltaMode === 0 && Math.abs(e.deltaY) >= 50 && Math.abs(e.deltaY - Math.round(e.deltaY)) < 0.01 &&
       e.wheelDeltaY && e.wheelDeltaY % 120 === 0));   // (a wheel click is 120; a trackpad's whole-number steps of 50+ px aren't clicks)
   // the glide has to cancel the browser's own step, so it listens only while a wheel mouse is in use (app1 khzWheelHold):
   // the first notch of a turn moves the browser's own step and switches it on, the next ones glide; a second and a half
   // after the last notch it's off again, and trackpad swipes don't wait for the page
-  let lastNotch = 0, off = 0;
-  const hold = khzWheelHold(() => Date.now() - lastNotch < 1500, e => {
+  // (2402, Brandon's Acrobat video, read frame by frame: each notch moves the pages 48 px on screen at any zoom — Windows'
+  // "lines to scroll" (3) × 16 px — at once, with no glide. "Like Acrobat" does the same; until 2402 it glided 2.5× the
+  // browser's 100 px step, about 5× Acrobat's.) To move the very first notch the same as the rest, the listener stays on
+  // while the pointer is over the pages once a wheel mouse has been used — but not within 10 s of a trackpad swipe, so a
+  // swipe never waits for the page (see khzWheelHold).
+  let lastNotch = 0, off = 0, mouseSeen = false, over = false;
+  const acrobatMode = () => getPref('wheelScroll', 'acrobat') === 'acrobat';
+  const hold = khzWheelHold(() => Date.now() - lastNotch < 1500 || (mouseSeen && over && acrobatMode() && performance.now() - lastSmooth > 10000), e => {
     if (e.defaultPrevented || !area.contains(e.target) || !notchOf(e)) return;
     const mode = getPref('wheelScroll', 'acrobat'); if (mode === 'normal') return;
     lastNotch = Date.now();
@@ -51710,13 +52077,25 @@ function khzZcGet(ps, key) { const e = khzZc.find(x => x.ps === ps && x.page ===
       if (/(auto|scroll)/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 1) return;
     }
     e.preventDefault();
+    if (mode === 'acrobat') {   // Acrobat: Windows' lines × 16 px a notch, at once (the browser's step is lines × 33⅓ px)
+      rem = 0;
+      const px = e.deltaMode === 1 ? e.deltaY * 16 : (() => {
+        const n = e.wheelDeltaY ? -e.wheelDeltaY / 120 : Math.sign(e.deltaY), per = Math.abs(e.deltaY / (n || 1));
+        return n * Math.max(1, Math.round(per * 3 / 100)) * 16;
+      })();
+      area.scrollTop += px;
+      return;
+    }
     const k = mode === 'faster' ? 4 : 2.5;
     const px = (e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY) * k;
     if (Math.sign(px) !== Math.sign(rem)) rem = 0;
     rem += px;
     if (!raf) raf = requestAnimationFrame(step);
   });
+  area.addEventListener('pointerenter', () => { over = true; hold.sync(); });
+  area.addEventListener('pointerleave', () => { over = false; hold.sync(); });
   area.addEventListener('wheel', e => {
+    if (notchOf(e)) mouseSeen = true;
     if (hold.on || !notchOf(e) || getPref('wheelScroll', 'acrobat') === 'normal') return;
     lastNotch = Date.now(); hold.sync();
     clearInterval(off); off = setInterval(() => { hold.sync(); if (!hold.on) clearInterval(off); }, 500);
@@ -51888,7 +52267,7 @@ function khzAdoptPageObjects(before) {
   if (!added.length || !state.history || !state.history.length) return;
   // (2414: the new objects are added to the end of each saved undo step's text as they are — before, every undo step was
   // read back into objects and written out again for each page made editable: 128 ms a page on the drawing set)
-  const js = JSON.stringify(added), body = js.slice(1, -1);
+  const js = khzSnap(added), body = js.slice(1, -1);
   const has = (h, a) => h.includes('"id":' + JSON.stringify(a.id));
   const first = added[0], last = added[added.length - 1];
   const old = before.hist || null;   // (the undo steps there were before they were made: the same texts, so found at once)
@@ -52622,9 +53001,17 @@ function khzLeaveActiveField() {
     const name = el.dataset.name; if (!name || state.khzEditField === name) return;
     state.khzEditField = name;
     const pages = setHidden(name, true); if (!pages.length) return;
-    el.classList.add('khz-ff-wait');               // the page still shows the old copy: don't show a second one yet
-    redraw(pages);
-    whenDrawn(pages, () => el.classList.remove('khz-ff-wait'));
+    // the page still shows the old copy: don't show a second one yet. (2402, Brandon's video: typing showed nothing
+    // until he left the field — the page took seconds to be drawn again on his PC. A field with nothing stored has no
+    // old copy to wait for, and the wait is never longer than 0.4 s: past that the typing box's own white covers it)
+    const had = String(state.formValues[name] == null ? '' : state.formValues[name]).trim() !== '' && state.formValues[name] !== 'Off';
+    if (had) {
+      el.classList.add('khz-ff-wait');
+      const show = () => el.classList.remove('khz-ff-wait');
+      setTimeout(show, 400);
+      redraw(pages);
+      whenDrawn(pages, show);
+    } else redraw(pages);
   }, true);
 
   // focusout comes after the field's own blur handler has stored the value
@@ -53334,6 +53721,10 @@ function khzPageUsed(n) {
   for (const m of khzPageLRU.slice(0, khzPageLRU.length - KHZ_KEEP_PAGES)) {
     const ps = state.pages && state.pages[m];
     if (!ps) continue;
+    // (2402) a page whose pictures are being got ready for Edit PDF is in use too: released halfway, the pictures it was
+    // waiting for never came and each was waited for 8 s — "Preparing image…" for about a minute on a page of 8 pictures
+    // (AOG Isometric Templates). It's released once they're ready.
+    if (ps._khzImgBusy) { keep.push(m); continue; }
     // (a page on screen is released too: its drawing is already on screen, and drawing it again — at another zoom —
     // decodes its pictures again)
     let ok = true;
@@ -53346,8 +53737,10 @@ document.addEventListener('khz-page-drawn', e => { try { khzPageUsed(e.detail); 
 {
   const _pibMem = prepareImageBitmaps;
   prepareImageBitmaps = function (n) {
+    const ps = state.pages && state.pages[n]; if (ps) ps._khzImgBusy = (ps._khzImgBusy || 0) + 1;
     const r = _pibMem.apply(this, arguments);
-    Promise.resolve(r).then(() => khzPageUsed(n), () => khzPageUsed(n));
+    const done = () => { if (ps) ps._khzImgBusy = Math.max(0, (ps._khzImgBusy || 1) - 1); khzPageUsed(n); };
+    Promise.resolve(r).then(done, done);
     return r;
   };
   const _lbMem = loadBytes;
@@ -57317,7 +57710,7 @@ khzFetchPageText = (prev => async function (n, pg) {
   const key = khzPref('srFast', true) !== false && !state.dirty && khzFfDocKey(); if (!key) return prev.apply(this, arguments);   // (the saved file's text only)
   try {
     const M = await khzFfLoad(key);
-    if (M.rec.pages && M.rec.pages[n]) return M.rec.pages[n];
+    if (M.rec.pages && M.rec.pages[n]) return prev.apply(this, arguments);   // (already saved; the PDF's own read is used — its font names are this load's, 2402)
     const tc = await prev.apply(this, arguments), keep = { items: tc.items.map(i => ({ str: i.str, dir: i.dir, width: i.width, height: i.height, transform: i.transform, fontName: i.fontName, hasEOL: i.hasEOL })), styles: tc.styles };
     if (KHZ_FF.mem === M) {
       M.rec.pages = M.rec.pages || {}; M.rec.pages[n] = keep;
@@ -57327,6 +57720,11 @@ khzFetchPageText = (prev => async function (n, pg) {
     return tc;
   } catch (e) { return prev.apply(this, arguments); }
 })(khzFetchPageText);
+// the saved copy, for words and places only (khzWordsText, app1)
+khzSavedPageText = (prev => async function (n, pg) {
+  const key = khzPref('srFast', true) !== false && !state.dirty && khzFfDocKey(); if (!key) return prev.apply(this, arguments);
+  try { const M = await khzFfLoad(key); return (M.rec.pages && M.rec.pages[n]) || prev.apply(this, arguments); } catch (e) { return prev.apply(this, arguments); }
+})(khzSavedPageText);
 
 // Trust Manager › Internet Access from PDF Files (Change Settings...): allow / block / ask, per website
 const khzNetCfg = () => ({ mode: khzPref('netMode', 'custom'), dflt: khzPref('netDefault', 'ask'), sites: khzPref('netSites', {}) || {} });
@@ -59190,6 +59588,75 @@ function khzOcCore(api) {
       } finally { P.FPDFPage_CloseAnnot(a); }
     }
   }
+  // (2402) EDIT PDF IN MEMORY, like Acrobat: a picture or drawing moved, sized, turned or taken off the page in Edit PDF
+  // is changed in this engine's own copy of the page (its objects: hidden, or given a new place) and the page drawn
+  // again — no new copy of the file. KHZ rebuilt the whole file for every move (about 0.45 s on a 57 MB file, and the old
+  // spot showed until then). The edits come with each drawing (m.edits: [{k:'img', i, box, off, D} | {k:'path', box,
+  // sw, stroke, fill, rank, off, D}]; D: the move as a page matrix); the file itself is written only when saved.
+  const IDM6 = [1, 0, 0, 1, 0, 0];
+  const getN = (fn, n, rd) => { const ps = []; for (let k = 0; k < n; k++) ps.push(api.alloc(8)); try { const ok = fn(...ps); return ok ? ps.map(q => rd(q, 1)[0]) : null; } finally { ps.forEach(q => api.free(q)); } };
+  const objMatrix = o => { const mp = api.alloc(24); try { return P.FPDFPageObj_GetMatrix(o, mp) ? api.getF32(mp, 6) : null; } finally { api.free(mp); } };
+  // the page's pictures (in drawing order, those inside forms too) and its own drawings, read once per page
+  function objList(r) {
+    if (r.objs) return r.objs;
+    const imgs = [], paths = [];
+    const rec = (o, F, nested) => ({ obj: o, m: objMatrix(o) || IDM6.slice(), F, nested, off: false, D: null, st: null });
+    if (r.under) imgs.push(rec(r.under.obj, IDM6, false));   // (the kept page photo: the page's first picture)
+    const walk = (holder, form, F) => {
+      const n = form ? P.FPDFFormObj_CountObjects(holder) : P.FPDFPage_CountObjects(holder);
+      for (let i = 0; i < n; i++) {
+        const o = form ? P.FPDFFormObj_GetObject(holder, i) : P.FPDFPage_GetObject(holder, i); if (!o) continue;
+        const t = P.FPDFPageObj_GetType(o);
+        if (t === 3) { const x = rec(o, F, form); const M = then(x.m, F); const xs = [M[4], M[0] + M[4], M[2] + M[4], M[0] + M[2] + M[4]], ys = [M[5], M[1] + M[5], M[3] + M[5], M[1] + M[3] + M[5]]; x.box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; imgs.push(x); }
+        else if (t === 2 && !form) { const x = rec(o, F, false); x.b = getN((a, b, c, d) => P.FPDFPageObj_GetBounds(o, a, b, c, d), 4, api.getF32); if (x.b) paths.push(x); }
+        else if (t === 5) { const fm = objMatrix(o); if (fm) walk(o, true, then(fm, F)); }
+      }
+    };
+    walk(r.page, false, IDM6);
+    return (r.objs = { imgs, paths });
+  }
+  const near = (a, b, t) => a.every((v, i) => Math.abs(v - b[i]) <= t);
+  function pickImg(L, e) {
+    const x = L.imgs[e.i]; if (x && near(x.box, e.box, 1)) return x;
+    const c = L.imgs.filter(y => near(y.box, e.box, 1)); return c.length === 1 ? c[0] : null;
+  }
+  // a drawing: its bounds take in its points and a little more (its line's width and corners); among several on the same
+  // spot (a pipe drawn as a wide dark line with a narrower light one on it) by its colours and width, then in order
+  function pathStyle(x) {
+    if (x.st) return x.st;
+    const mode = getN((a, b) => P.FPDFPath_GetDrawMode(x.obj, a, b), 2, api.getI32) || [0, 0];
+    const col = fn => getN((a, b, c, d) => fn(x.obj, a, b, c, d), 4, api.getU32);
+    const sc = Math.sqrt(Math.abs(x.m[0] * x.m[3] - x.m[1] * x.m[2])) || 1;
+    const w = getN(a => P.FPDFPageObj_GetStrokeWidth(x.obj, a), 1, api.getF32);
+    return (x.st = { fill: mode[0] ? col(P.FPDFPageObj_GetFillColor) : null, stroke: mode[1] ? col(P.FPDFPageObj_GetStrokeColor) : null, sw: w ? w[0] * sc : 0 });
+  }
+  function pickPath(L, e) {
+    const pad = 1 + 6 * (e.sw || 0), b = e.box;
+    let c = L.paths.filter(x => x.b[0] <= b[0] + 0.5 && x.b[1] <= b[1] + 0.5 && x.b[2] >= b[2] - 0.5 && x.b[3] >= b[3] - 0.5 && x.b[0] >= b[0] - pad && x.b[1] >= b[1] - pad && x.b[2] <= b[2] + pad && x.b[3] <= b[3] + pad);
+    if (c.length > 1) {
+      const close = (u, v) => !u === !v && (!u || Math.abs(u[0] - v[0]) <= 48 && Math.abs(u[1] - v[1]) <= 48 && Math.abs(u[2] - v[2]) <= 48);
+      c = c.filter(x => { const s = pathStyle(x); return close(s.stroke, e.stroke) && close(s.fill, e.fill) && (!e.stroke || Math.abs(s.sw - e.sw) <= 0.15 * e.sw + 0.15); });
+    }
+    return c[e.rank || 0] || null;
+  }
+  function editObj(x, off, D) {
+    if (x.off !== off) { P.FPDFPageObj_SetIsActive(x.obj, off ? 0 : 1); x.off = off; }
+    const same = (A, B) => (!A && !B) || (!!A && !!B && A.every((v, i) => Math.abs(v - B[i]) < 1e-7));
+    if (same(x.D, D)) return;
+    // the move in the object's own space (inside a form: the form's placement around it)
+    const own = X => x.nested ? then(then(x.F, X), inv(x.F)) : X;
+    const M = D ? then(x.m, own(D)) : x.m, mp = api.alloc(24); api.setF32(mp, M); P.FPDFPageObj_SetMatrix(x.obj, mp); api.free(mp);
+    if (P.FPDFPageObj_GetClipPath(x.obj)) { const S = own(then(inv(x.D || IDM6), D || IDM6)); P.FPDFPageObj_TransformClipPath(x.obj, S[0], S[1], S[2], S[3], S[4], S[5]); }   // (its frame goes with it)
+    x.D = D ? D.slice() : null;
+  }
+  function setEdits(r, edits) {
+    const key = JSON.stringify(edits); if (key === (r.edits || '[]')) return true;
+    if (edits.length && !(P.FPDFPageObj_SetIsActive && P.FPDFPageObj_SetMatrix && P.FPDFPageObj_GetBounds)) return false;   // (a PDFium without them)
+    const L = objList(r), want = new Map();
+    for (const e of edits) { const x = e.k === 'img' ? pickImg(L, e) : pickPath(L, e); if (!x || want.has(x)) return false; want.set(x, e); }
+    for (const x of L.imgs.concat(L.paths)) { const e = want.get(x); if (e || x.off || x.D) editObj(x, !!(e && e.off), e && e.D ? e.D : null); }
+    r.edits = key; return true;
+  }
   function setHidden(r, hide) {   // markups KHZ draws itself are left out of the page drawing (pdf.js: annotationStorage noView)
     const key = hide.join(','); if (key === r.hidden) return; r.hidden = key;
     const set = new Set(hide), n = P.FPDFPage_GetAnnotCount(r.page);
@@ -59203,12 +59670,59 @@ function khzOcCore(api) {
   const fill = bg => { if (!bg) return 0xFFFFFFFF;   // (FillRect takes ARGB)
     const m = /rgba?\(([^)]+)\)/.exec(bg); if (m) { const v = m[1].split(',').map(Number); const a = v.length > 3 ? Math.round(v[3] * 255) : 255; return ((a << 24) | (v[0] << 16) | (v[1] << 8) | v[2]) >>> 0; } const h = /^#?([0-9a-f]{6})$/i.exec(bg); return h ? (0xFF000000 | parseInt(h[1], 16)) >>> 0 : 0xFFFFFFFF; };
 
+  // (2402) THE TEXT OVER A PICTURE STAYS OVER IT WHILE THE PICTURE IS DRAGGED (Brandon: "when sizing or moving a picture the
+  // text behind it hides … its pulling the picture out in front of it"). The screen asks for the page in two layers: the
+  // page without the picture (an ordinary drawing, the picture in m.edits as off) and this one, only what the page draws
+  // after the picture (text, lines, other pictures over it) on a clear background; the moving picture goes between them.
+  const sameObj = api.same || ((p, q) => p === q);
+  async function layerOver(r, m) {
+    const L = objList(r), e = m.layer, x = e.k === 'img' ? pickImg(L, e) : pickPath(L, e);
+    if (!x || (r.under && sameObj(x.obj, r.under.obj)) || !P.FPDFPageObj_SetIsActive) return plain({ rid: m.rid, fallback: 'layer not found' });
+    // where it is in the page's drawing order (inside forms too): everything up to it is left out of this drawing
+    const pathTo = (holder, form) => {
+      const n = form ? P.FPDFFormObj_CountObjects(holder) : P.FPDFPage_CountObjects(holder);
+      for (let i = 0; i < n; i++) {
+        const o = form ? P.FPDFFormObj_GetObject(holder, i) : P.FPDFPage_GetObject(holder, i); if (!o) continue;
+        if (sameObj(o, x.obj)) return [i];
+        if (P.FPDFPageObj_GetType(o) === 5 && P.FPDFFormObj_CountObjects) { const q = pathTo(o, true); if (q) return [i].concat(q); }
+      }
+      return null;
+    };
+    const at = pathTo(r.page, false); if (!at) return plain({ rid: m.rid, fallback: 'layer not found' });
+    const already = L.imgs.concat(L.paths).filter(y => y.off).map(y => y.obj), changed = [];
+    const off = o => { if (already.some(q => sameObj(q, o))) return; P.FPDFPageObj_SetIsActive(o, 0); changed.push(o); };
+    let holder = r.page, form = false;
+    at.forEach((k, depth) => {
+      for (let i = 0; i <= k; i++) {
+        if (i === k && depth < at.length - 1) break;   // (the form it's in stays: what it draws after the picture is wanted)
+        const o = form ? P.FPDFFormObj_GetObject(holder, i) : P.FPDFPage_GetObject(holder, i); if (o) off(o);
+      }
+      if (depth < at.length - 1) { holder = form ? P.FPDFFormObj_GetObject(holder, k) : P.FPDFPage_GetObject(holder, k); form = true; }
+    });
+    let out;
+    try {
+      const M = then(inv(r.base), m.t);
+      const bmp = P.FPDFBitmap_Create(m.w, m.h, 1); P.FPDFBitmap_FillRect(bmp, 0, 0, m.w, m.h, 0);
+      const mp = api.alloc(24), cp = api.alloc(16); api.setF32(mp, M); api.setF32(cp, [0, 0, m.w, m.h]);
+      P.FPDF_RenderPageBitmapWithMatrix(bmp, r.page, mp, cp, 0x10);   // (no markups: they're in the layer below)
+      api.free(mp); api.free(cp);
+      out = api.pixels(P.FPDFBitmap_GetBuffer(bmp), P.FPDFBitmap_GetStride(bmp), m.w, m.h);
+      P.FPDFBitmap_Destroy(bmp);
+    } finally { changed.forEach(o => P.FPDFPageObj_SetIsActive(o, 1)); }
+    const a = await api.answer(out, m.w, m.h);
+    Object.assign(a.fields, { rid: m.rid, layer: true });
+    return a;
+  }
   const queue = [], byRid = new Map(); let busy = false;
+  // (2402) the pages on screen ("doc:index", sent by the screen as you scroll): their drawings go first. One drawing at
+  // a time in the order asked, a page being typed on waited ~10 s behind the pages a scroll had passed (Brandon's report)
+  let focus = new Set();
+  const next = () => { let i = queue.findIndex(m => m.op === 'render' && focus.has(m.id + ':' + m.index)); if (i < 0) i = 0; return queue.splice(i, 1)[0]; };
   async function pump() {
     if (busy) return; busy = true;
     while (queue.length) {
-      const m = queue.shift();
-      try { const a = await handle(m); if (a) api.post(a.fields, a.transfer); }
+      const m = next(), t1 = performance.now();
+      try { const a = await handle(m); if (a && m.op === 'render' && a.fields && m._in) { a.fields.waitMs = Math.round(t1 - m._in); a.fields.drawMs = Math.round(performance.now() - t1); } if (a) api.post(a.fields, a.transfer); }
       catch (e) { api.post({ rid: m.rid, error: String(e && e.message || e) }, []); }
     }
     busy = false;
@@ -59286,6 +59800,8 @@ function khzOcCore(api) {
       // (the form handling draws a page only upright and unturned: a turned page with form fields goes to pdf.js)
       { const Mt = then(inv(r.base), m.t); if (d.form && r.widgets && !(Math.abs(Mt[1]) < 1e-6 && Math.abs(Mt[2]) < 1e-6 && Mt[0] > 0 && Mt[3] > 0)) return plain({ rid: m.rid, fallback: 'form field on a turned page' }); }
       setHidden(r, m.hide || []);
+      if (!setEdits(r, m.edits || [])) return plain({ rid: m.rid, fallback: 'edit not found' });   // (2402: Edit PDF in memory, above)
+      if (m.layer) return layerOver(r, m);   // (2402: only what's drawn over a picture being dragged, layerOver above)
       const M = then(inv(r.base), m.t);
       const bmp = P.FPDFBitmap_Create(m.w, m.h, 1); P.FPDFBitmap_FillRect(bmp, 0, 0, m.w, m.h, r.under ? 0 : fill(m.bg));
       const mp = api.alloc(24), cp = api.alloc(16); api.setF32(mp, M); api.setF32(cp, [0, 0, m.w, m.h]);
@@ -59318,7 +59834,9 @@ function khzOcCore(api) {
   return {
     message(m) {
       if (m.op === 'cancel') { const q = byRid.get(m.target); if (q) q.cancelled = true; return; }
+      if (m.op === 'focus') { focus = new Set(m.pages || []); return; }
       byRid.set(m.rid, m); if (byRid.size > 500) byRid.delete(byRid.keys().next().value);
+      m._in = performance.now();   // (when it came in: an answer says how long it waited and how long it took)
       queue.push(m); pump();
     },
   };
@@ -59414,7 +59932,7 @@ function khzOcStartW(key = 'w') {
   const E = khzOc.eng[key] = { failed: false, post: null, ready: null };
   E.ready = (async () => {
     const url = URL.createObjectURL(new Blob([khzOcWorkerSource()], { type: 'text/javascript' }));
-    const w = new Worker(url, { type: 'module', name: key === 'p' ? 'KHZ Overclock photos' : 'KHZ Overclock' });
+    const w = new Worker(url, { type: 'module', name: key === 'p' ? 'KHZ Overclock photos' : key === 'w2' ? 'KHZ Overclock 2' : 'KHZ Overclock' });
     E.worker = w; E.post = (m, transfer) => w.postMessage(m, transfer || []);
     w.onmessage = e => khzOcAnswer(e.data);
     w.onerror = e => khzOcEngineDown(key, e.message || e);
@@ -59549,7 +60067,37 @@ function khzOcStart() {
   khzOc.ready = (async () => (await khzOcStartN()) || (await khzOcStartW()))().then(ok => { if (!ok) khzOc.failed = true; return ok; });
   return khzOc.ready;
 }
+// (2402) the WebAssembly engine is told which pages are on screen (and the ones next to the current page): it draws
+// those first. It draws one page at a time; after a scroll a page being typed on waited ~10 s behind pages already gone
+function khzOcFocus() {
+  ['w', 'w2'].forEach(k => {
+    const E = khzOc.eng && khzOc.eng[k]; if (!E || E.failed || !E.post) return;
+    const pages = [], cur = state.currentPage || 1;
+    Object.values(state.pages || {}).forEach(ps => {
+      if (!ps || !(ps.visible || Math.abs(ps.n - cur) <= 1)) return;
+      const d = khzOc.docs.get(ps.page && ps.page._khzDoc || state.pdfDoc), id = d && d.ids && d.ids[k];
+      if (id) pages.push(id + ':' + (ps.n - 1));
+    });
+    const key = pages.join(','); khzOcFocus.last = khzOcFocus.last || {}; if (key === khzOcFocus.last[k]) return; khzOcFocus.last[k] = key;
+    E.post({ op: 'focus', pages });
+  });
+}
+// (2402, Brandon's developer report: page 3 of the 1,047-page cookbook took 16.9 s at 1600% after Prepare Form) a page
+// with form fields is drawn by WebAssembly (the native engines pass it on), and one WebAssembly engine draws one page at
+// a time. A second one starts when such a page is first asked for (on a computer with 4 or more processors): each page
+// goes to the one with fewer drawings waiting. A page whose photo is kept (khzOcPhoto) stays with the first, which holds it.
+const KHZ_OC_W2 = (() => { try { return (navigator.hardwareConcurrency || 4) >= 4 && getPref('engineOCPool', true) !== false; } catch (e) { return false; } })();
+async function khzOcPickW(wk) {
+  if (!KHZ_OC_W2 || khzOc.kept.has(wk) || khzOc.photoJobs.has(wk)) return 'w';
+  if (!khzOc.eng.w2) khzOcStartW('w2');
+  const E2 = khzOc.eng.w2; if (!E2 || E2.failed) return 'w';
+  if (!E2.post || !E2.up) { E2.ready.then(ok => { E2.up = !!ok; }); return 'w'; }   // (still starting: the first one draws meanwhile)
+  let a = 0, b = 0; khzOc.waitEng.forEach(x => { if (x === 'w') a++; else if (x === 'w2') b++; });
+  return b < a ? 'w2' : 'w';
+}
+{ const _vis = onPageVisibility; onPageVisibility = function () { const r = _vis.apply(this, arguments); try { khzOcFocus(); } catch (e) {} return r; }; }
 function khzOcAsk(m, transfer, e = 'w') {
+  if ((e === 'w' || e === 'w2') && m.op === 'render') { try { khzOcFocus(); } catch (er) {} }
   const rid = ++khzOc.seq; m.rid = rid;
   const E = khzOc.eng[e];
   if (!E || E.failed || !E.post) return Promise.resolve({ rid, error: 'engine not running' });
@@ -59571,7 +60119,7 @@ function khzOcDocIn(pdfDoc, e) {
   d.ids = d.ids || {}; d.opening = d.opening || {}; d.inst = d.inst || {};
   if (d.inst[e] && d.inst[e] !== khzOc.eng[e]) { delete d.ids[e]; delete d.opening[e]; }   // (that engine was started again: its copy is gone)
   if (!d.opening[e]) d.opening[e] = (async () => {
-    if (!await (/^n/.test(e) ? khzOcStartN(e) : khzOcStartW())) { if (/^n/.test(e)) delete d.opening[e]; return 0; }
+    if (!await (/^n/.test(e) ? khzOcStartN(e) : khzOcStartW(e))) { if (/^n/.test(e)) delete d.opening[e]; return 0; }
     d.inst[e] = khzOc.eng[e];
     const id = ++khzOc.docSeq;
     const r = await khzOcAsk({ op: 'open', id, bytes: d.bytes, password: d.password }, null, e);
@@ -59615,7 +60163,7 @@ function khzOcWhyNot(page, params) {
 }
 function khzOcEligible(page, params) { return !khzOcWhyNot(page, params); }
 // which engine drew a canvas (Developer Mode's page labels and logs read it)
-function khzOcNote(c, engine, ms, why, n) { if (!c) return; const was = c._khzDraw && c._khzDraw.engine; c._khzDraw = { engine, ms: Math.round(ms), why: why || '', at: performance.now(), page: n }; if (was !== engine && n && typeof khzFfRefit === 'function') khzFfRefit(n); if (khzOc.onDraw) try { khzOc.onDraw(c, c._khzDraw); } catch (e) {} }
+function khzOcNote(c, engine, ms, why, n) { if (!c || c._khzQuiet) return; const was = c._khzDraw && c._khzDraw.engine; c._khzDraw = { engine, ms: Math.round(ms), why: why || '', at: performance.now(), page: n }; if (was !== engine && n && typeof khzFfRefit === 'function') khzFfRefit(n); if (khzOc.onDraw) try { khzOc.onDraw(c, c._khzDraw); } catch (e) {} }
 // a Font Size Auto text field is drawn at KHZ's (Acrobat's) size, not PDFium's own Auto (bigger, in steps): the field's
 // look for this drawing gets that size in its DA (app7 khzFfAutoPt); '' when the field has its own size
 function khzOcAutoDA(num, value) {
@@ -59644,11 +60192,20 @@ function khzOcRender(page, params, orig, self, args) {
     const std = why => { fallbackTask = orig.apply(self, args); return fallbackTask.promise.then(v => { khzOcNote(c, 'Standard', performance.now() - t0, why, page._pageIndex + 1); return v; }); };
     if (!await khzOcStart()) return std('Overclock could not start');
     let e = khzOc.force !== 'w' && khzOc.eng.n && !khzOc.eng.n.failed && (khzOc.eng.n.up || (!khzOc.eng.n.again && await khzOc.eng.n.ready)) ? 'n' : 'w', r = null, id = 0, via = khzOc.force === 'n' && e === 'w' ? 'native engine not running' : '';
+    let wid = 0, we = 'w';   // (the page's id in the first WebAssembly engine, and the WebAssembly engine that draws it)
     for (;;) {
-      id = await khzOcDocIn(page._khzDoc, e);
+      if (e === 'w') {
+        wid = await khzOcDocIn(page._khzDoc, 'w'); we = 'w'; id = wid;
+        if (wid) { const p2 = await khzOcPickW(wid + ':' + page._pageIndex); if (p2 !== 'w') { const id2 = await khzOcDocIn(page._khzDoc, p2); if (id2) { we = p2; id = id2; } } }
+      } else id = await khzOcDocIn(page._khzDoc, e);
       if (cancelled) throw khzOcCancelled();
       if (id) {
         const msg = { op: 'render', id, index: page._pageIndex, w: c.width, h: c.height, t: T, annots: mode !== pdfjsLib.AnnotationMode.DISABLE, hide, bg: params.background || '' };
+        // (2402) Edit PDF in memory (app2e khzNeSync): this page's pictures and drawings hidden or moved in the engine's copy
+        { const ne = state.khzNE, ed = ne && ne.doc === page._khzDoc && ne.pages[page._pageIndex + 1]; if (ed && ed.length) msg.edits = ed; }
+        // (2402) the layers of a picture being dragged (app297 khzHomeEngine): their own edits, and only the part over it
+        if (params._khzEdits) msg.edits = params._khzEdits;
+        if (params._khzLayer) msg.layer = params._khzLayer;
         if (e === 'n') { msg.marks = await khzOcMarks(page); msg.forced = khzOc.force === 'n'; }
         else {   // form fields: KHZ's values (pdf.js's annotation storage) and the ones hidden
           const marks = await khzOcMarks(page);
@@ -59658,12 +60215,12 @@ function khzOcRender(page, params, orig, self, args) {
         if (e === 'w') {
           // the photo is prepared at the same time as the page's first drawing; once the page shows, later drawings
           // wait for it (a drawing with the photo in it takes longer than the photo's preparation)
-          const job = khzOcPhoto(page._khzDoc, id, page._pageIndex), dk = id + ':' + page._pageIndex;
+          const job = khzOcPhoto(page._khzDoc, wid, page._pageIndex), dk = wid + ':' + page._pageIndex;
           if (khzOc.drawn.has(dk) && khzOc.photoJobs.has(dk)) { await job; if (cancelled) throw khzOcCancelled(); }
         }
         eng = e;
         if (e === 'n') r = await khzOcNativeDraw(page, msg, (x, k) => sentTo.push([x, k]));
-        else { const p = khzOcAsk(msg, null, e); sentTo.push([msg.rid, e]); r = await p; }
+        else { const p = khzOcAsk(msg, null, we); sentTo.push([msg.rid, we]); r = await p; }
         if (cancelled) { if (r.bitmap) r.bitmap.close(); throw khzOcCancelled(); }
       } else r = { error: 'document not open' };
       // the native engine passes a page on to the WebAssembly one, unless pdf.js is needed anyway
@@ -59675,7 +60232,10 @@ function khzOcRender(page, params, orig, self, args) {
       break;
     }
     if (r.fallback || r.error) {
+      if (params._khzOnly) throw new Error('Overclock: ' + (r.fallback || r.error));   // (app297's layers: no other way)
       if (r.error) console.warn('KHZ Overclock: page', page._pageIndex + 1, r.error);
+      // (2402) a page whose in-memory edits no engine could make: Edit PDF goes back to rebuilding the file (app2e)
+      { const ne = state.khzNE; if (ne && ne.doc === page._khzDoc && (ne.pages[page._pageIndex + 1] || []).length) { console.warn('Edit PDF in memory: page', page._pageIndex + 1, r.fallback || r.error, '— rebuilding the file instead'); state._khzNeOff = state.docGen; setTimeout(() => { try { syncContent(); } catch (e) {} }, 0); } }
       khzOc.stats.pdfjs++; (khzOc.stats.why = khzOc.stats.why || {})[r.fallback || 'error'] = ((khzOc.stats.why || {})[r.fallback || 'error'] || 0) + 1;
       return std(r.fallback || r.error);
     }
@@ -59698,8 +60258,10 @@ function khzOcRender(page, params, orig, self, args) {
     ctx.globalCompositeOperation = 'copy'; ctx.drawImage(r.bitmap, 0, 0);
     ctx.restore();
     r.bitmap.close();
-    khzOc.stats.oc++; khzOc.last = Math.round(performance.now() - t0); khzOc.drawn.add(id + ':' + page._pageIndex);
+    khzOc.stats.oc++; khzOc.last = Math.round(performance.now() - t0); khzOc.drawn.add(wid + ':' + page._pageIndex);
+    if (we !== 'w') khzOc.stats.w2 = (khzOc.stats.w2 || 0) + 1;
     khzOcNote(c, 'Overclock WebAssembly' + (r.under ? ' + photo kept' : ''), khzOc.last, via, page._pageIndex + 1);
+    if (c._khzDraw && r.waitMs != null) Object.assign(c._khzDraw, { wait: r.waitMs, draw: r.drawMs, eng: we });
   })();
   return { promise, cancel() { cancelled = true; sentTo.forEach(([x, k]) => { const E = khzOc.eng[k]; if (x && E && E.post && !E.failed) E.post({ op: 'cancel', target: x }); }); if (fallbackTask) fallbackTask.cancel(); }, get separateAnnots() { return false; }, onContinue: null };
 }
@@ -60105,7 +60667,7 @@ function khzDevTilesLoop() {
 function khzDevSoft() {
   const area = $('canvas-area'); if (!area) return 0;
   const ar = area.getBoundingClientRect(); let tot = 0, bad = 0;
-  Object.values(state.pages || {}).forEach(ps => {
+  khzNearPages().forEach(ps => {   // (only pages near the screen can be on it: 2402, it measured all 1,047 every frame)
     if (!ps || !ps.wrapper) return; const wr = ps.wrapper.getBoundingClientRect();
     const x0 = Math.max(ar.left, wr.left), y0 = Math.max(ar.top, wr.top), x1 = Math.min(ar.right, wr.right), y1 = Math.min(ar.bottom, wr.bottom);
     if (x1 <= x0 || y1 <= y0) return; const A = (x1 - x0) * (y1 - y0); tot += A;
@@ -60121,6 +60683,42 @@ function khzDevSoft() {
 // ---------- performance meter ----------
 const khzDevPerf = { frames: [], long: [], raf: 0 };
 try { new PerformanceObserver(l => { if (!khzDev.unlocked) return; l.getEntries().forEach(e => { khzDevPerf.long.push({ at: e.startTime, ms: Math.round(e.duration) }); if (khzDev.on.stutter && e.duration > 80) khzDevStutter(e); }); if (khzDevPerf.long.length > 200) khzDevPerf.long.splice(0, 100); }).observe({ type: 'longtask', buffered: false }); } catch (e) {}
+// (2402, Brandon's developer report: "app stopped 1627 ms · no page drawing", 8.6 s after his last input — nothing said
+// what ran) every frame that holds the app up 200 ms or more keeps the code that ran in it (the browser's long animation
+// frame record): its name, where it is in the app, what started it (a timer, a click, a page watcher…), and how long the
+// browser spent working out the page layout because of it
+const khzDevWhy = [];
+try { new PerformanceObserver(l => { if (!khzDev.unlocked) return; l.getEntries().forEach(e => {
+  if (e.duration < 200) return;
+  const here = location.href.split('#')[0];
+  const sc = [...(e.scripts || [])].sort((a, b) => b.duration - a.duration).slice(0, 4).map(s => {
+    const src = s.sourceURL && s.sourceURL !== here ? ' in ' + String(s.sourceURL).split('/').pop().slice(0, 40) : '';
+    const at = s.sourceCharPosition >= 0 ? ' ' + khzDevCodeAt(s.sourceCharPosition, src) : '';
+    const lay = s.forcedStyleAndLayoutDuration >= 10 ? `, layout ${Math.round(s.forcedStyleAndLayoutDuration)} ms` : '';
+    return `${s.sourceFunctionName || '(anonymous)'}${at}${src} \u2190 ${s.invoker || s.invokerType || '?'} ${Math.round(s.duration)} ms${lay}`;
+  });
+  khzDevWhy.push({ at: e.startTime, ms: Math.round(e.duration), layout: Math.round(e.styleAndLayoutStart ? e.startTime + e.duration - e.styleAndLayoutStart : 0), sc });
+  if (khzDevWhy.length > 30) khzDevWhy.shift();
+}); }).observe({ type: 'long-animation-frame', buffered: false }); } catch (e) {}
+function khzDevLineProbe() { return new Error().stack; }
+// a place in the app's own code as the profiler names it (@line); other scripts keep the character position
+function khzDevCodeAt(pos, other) {
+  if (other) return '@c' + pos;
+  try {
+    if (!khzDevCodeAt.lines) {
+      // the app's code is the longest script on the page; its first line's number in the file is found once
+      const big = [...document.scripts].filter(x => !x.src).sort((a, b) => b.text.length - a.text.length)[0];
+      const nl = []; for (let i = big.text.indexOf('\n'); i >= 0; i = big.text.indexOf('\n', i + 1)) nl.push(i);
+      // (this function's own line, from an error's stack, against its place in the script's text)
+      const m = /:(\d+):\d+\)?\s*$/m.exec(String(khzDevLineProbe()).split('\n').find(x => /khzDevLineProbe/.test(x)) || '');
+      const me = big.text.indexOf('function khzDevLineProbe()'); let before = 0; for (const i of nl) { if (i < me) before++; else break; }
+      khzDevCodeAt.lines = { nl, first: m && me >= 0 ? +m[1] - before : 1 };
+    }
+    const { nl, first } = khzDevCodeAt.lines; let lo = 0, hi = nl.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (nl[m] < pos) lo = m + 1; else hi = m; }
+    return '@' + (first + lo);
+  } catch (e) { return '@c' + pos; }
+}
 function khzDevStutter(e) {
   const pages = Object.values(state.pages || {}).filter(ps => ps && (ps.task || ps.tileTask)).map(ps => ps.n + (ps.task ? '' : ' (sharp part)'));
   const li = khzDev.lastInput, scrolling = khzDevS && khzDevS.open && !khzDevS.stoppedAt, zooming = khzDevZ && khzDevZ.open;
@@ -60343,7 +60941,7 @@ function khzDevInfo() {
   L.push(`Screen ${screen.width}×${screen.height} · pixel ratio ${window.devicePixelRatio} · window ${innerWidth}×${innerHeight} · processors ${navigator.hardwareConcurrency || '?'}${navigator.deviceMemory ? ' · memory ~' + navigator.deviceMemory + ' GB' : ''}`);
   L.push(`pdf.js ${pdfjsLib.version || '?'}`);
   const E = khzOc.eng || {}, es = e => !e ? 'not started' : e.failed ? 'failed' : e.post ? 'running' : 'starting';
-  L.push(`KHZ Overclock: ${khzOc.on ? 'on' : 'off'}${khzOc.force ? ' · forced: ' + { n: 'native', w: 'WebAssembly', pdfjs: 'standard' }[khzOc.force] : ''} · native engine ${es(E.n)} · WebAssembly engine ${es(E.w)}`);
+  L.push(`KHZ Overclock: ${khzOc.on ? 'on' : 'off'}${khzOc.force ? ' · forced: ' + { n: 'native', w: 'WebAssembly', pdfjs: 'standard' }[khzOc.force] : ''} · native engine ${es(E.n)} · WebAssembly engine ${es(E.w)}${E.w2 ? ' · second WebAssembly engine ' + es(E.w2) + ` (drew ${khzOc.stats.w2 || 0})` : ''}`);
   L.push(`  pages drawn: Overclock ${khzOc.stats.oc} (native ${khzOc.stats.native || 0}) · standard ${khzOc.stats.pdfjs}${khzOc.stats.why ? ' · why standard: ' + JSON.stringify(khzOc.stats.why) : ''}${khzOc.stats.toWasm ? ' · native passed on: ' + JSON.stringify(khzOc.stats.toWasm) : ''}`);
   { const t = typeof khzMainDrawText === 'function' ? khzMainDrawText() : ''; if (t) L.push(t); }
   { const t = typeof khzOcPoolText === 'function' ? khzOcPoolText() : ''; if (t) L.push(t); }
@@ -60353,11 +60951,12 @@ function khzDevInfo() {
     const b = state.fileBytes ? state.fileBytes.length : 0;
     L.push('', `Document: ${state.fileName || '?'} · ${state.totalPages} page(s) · ${(b / 1048576).toFixed(1)} MB`);
     if (ps && ps.vp) { const w = ps.vp.width / state.scale, h = ps.vp.height / state.scale; L.push(`Page ${ps.n}: ${(w / 72).toFixed(2)} × ${(h / 72).toFixed(2)} in · zoom ${Math.round(state.scale / khzZR() * 100)}% · drawing ${ps.canvas ? ps.canvas.width + '×' + ps.canvas.height : '?'} px${ps.capped ? ' (capped: a sharp part is drawn over it)' : ''}`); }
-    if (ps && ps.canvas && ps.canvas._khzDraw) { const d = ps.canvas._khzDraw; L.push(`  drawn by ${d.engine} in ${d.ms} ms${d.why ? ' (' + d.why + ')' : ''}`); }
+    if (ps && ps.canvas && ps.canvas._khzDraw) { const d = ps.canvas._khzDraw; L.push(`  drawn by ${d.engine} in ${d.ms} ms${d.why ? ' (' + d.why + ')' : ''}${d.wait != null ? ` \u00b7 ${d.eng === 'w2' ? 'second ' : ''}engine: waited ${d.wait} ms in its line, drew it in ${d.draw} ms` : ''}`); }
     const hidden = Object.values(state.nativeIds || {}).reduce((s, a) => s + a.length, 0);
     L.push(`Markups: ${(state.annotations || []).length} drawn by KHZ · ${hidden} from the file redrawn by KHZ · form fields ${(state.formFields || []).length || 0} · layers ${state.ocConfig ? 'yes' : 'no'}`);
   } else L.push('', 'No document open.');
   if (performance.memory) L.push(`Memory: ${Math.round(performance.memory.usedJSHeapSize / 1048576)} MB used of ${Math.round(performance.memory.jsHeapSizeLimit / 1048576)} MB`);
+  try { const hb = (state.history || []).reduce((s, h) => s + (h ? h.length * 2 : 0), 0); L.push(`Undo history: ${(state.history || []).length} steps, ${(hb / 1048576).toFixed(1)} MB · pictures kept once: ${khzPix.byKey.size}, ${(khzPix.bytes / 1048576).toFixed(1)} MB`); } catch (e) {}
   const cv = [...document.querySelectorAll('#canvas-area canvas')]; L.push(`Page pictures: ${cv.length} canvases, ${Math.round(cv.reduce((s, c) => s + c.width * c.height * 4, 0) / 1048576)} MB`);
   return L.join('\n');
 }
@@ -60370,6 +60969,10 @@ async function khzDevReport() {
   if (khzDev.draws.length) L.push('', `Page drawings (${khzDev.draws.length}):`, ...khzDev.draws.map(d => `  ${t(d.at)} page ${d.page} ${d.part} ${d.px}: ${d.engine} ${d.ms} ms${d.why ? ' (' + d.why + ')' : ''}`));
   if (khzDev.timeline.length) L.push('', `Timeline (${khzDev.timeline.length}, stutters, F9 marks, A/B, scrolls):`, ...khzDev.timeline.map(e => `  ${t(e.at)} ${e.kind}: ${e.text}`));
   const stalls = khzDevPerf.long.slice(-30); if (stalls.length) L.push('', 'Main-thread stalls (last 30):', '  ' + stalls.map(s => `${t(s.at)} ${s.ms} ms`).join(', '));
+  if (khzDevWhy.length) {
+    L.push('', 'Long stalls (200 ms or more) \u2014 what ran:');
+    khzDevWhy.forEach(w => L.push(`  ${t(w.at)} ${w.ms} ms${w.layout >= 10 ? ` \u00b7 page layout at the end ${w.layout} ms` : ''}`, ...(w.sc.length ? w.sc.map(x => '    ' + x) : ['    no app code (the browser itself: layout, painting, or freeing memory)'])));
+  }
   if (typeof khzOcrStats !== 'undefined' && khzOcrStats.length) L.push('', `Text recognition timings (ms; ${khzOcrStats.length}):`, ...khzOcrStats.map(x => '  ' + Object.entries(x).filter(([k, v]) => v !== undefined && v !== null).map(([k, v]) => k + ' ' + (typeof v === 'object' && v ? JSON.stringify(v) : v)).join(' · ')));
   if (typeof khzOcrAiWhereText === 'function' && window.khzDesktop) L.push('', khzOcrAiWhereText());
   if (typeof khzOcrByPage !== 'undefined' && khzOcrByPage.size) L.push('', `Text recognition, page by page (latest run of each page; ${khzOcrByPage.size}):`, ...khzOcrByPageText());
@@ -62955,11 +63558,16 @@ function khzRcToRuns(rc, ds, a) {
       if (tag === 'u') s2.underline = true;
       if (tag === 's' || tag === 'strike') s2.strike = true;
       if (tag === 'sup') s2.script = 'sup'; if (tag === 'sub') s2.script = 'sub';
-      if (BLOCK.test(tag)) { if (!firstBlock) add('\n', st); firstBlock = false; if (s2.align && !align) align = s2.align; }
+      // (2402) a line break at the very end of a paragraph — "-Tank will be buried&#13;</p>" — ends that paragraph, as
+      // in Acrobat: the next paragraph doesn't add a second break (the Site Plan's comment came out double-spaced and ran
+      // out of its box)
+      if (BLOCK.test(tag)) { const tl = pieces.length ? pieces[pieces.length - 1].t : ''; if (!firstBlock && !tl.endsWith('\n')) add('\n', st); firstBlock = false; if (s2.align && !align) align = s2.align; }
       walk(n, s2);
     }
   };
   walk(body, start);
+  // (and a break at the very end of the comment is dropped, as Acrobat shows it — no empty last line)
+  { const lp = pieces[pieces.length - 1]; if (lp && lp.t.endsWith('\n')) { lp.t = lp.t.slice(0, -1); if (!lp.t) pieces.pop(); } }
   const text = pieces.map(p => p.t).join('');
   if (!text.trim()) return null;
   // runs keep only what differs from the box's own style (the box's font, size and colour stay its settings)
@@ -63873,6 +64481,9 @@ function khzUpdRender() {
         khzUpd.st = { kind: 'downloading', version: u.version }; khzUpdRender();
       }
       else if (a === 'page' && D && D.openUrl) D.openUrl(u.url || 'https://github.com/BrandonAOG/PDF/releases/latest');
+      else if (a === 'move' && D && D.moveToApplications) khzMoveToApps();
+      else if (a === 'never') { setPrefs({ macMoveAsk: false }); khzUpd.hidden = true; khzUpdRender(); }
+      else if (a === 'reveal' && D && D.showInFolder && u.path) D.showInFolder(u.path);
     });
     document.body.appendChild(el);
   }
@@ -63903,6 +64514,21 @@ function khzUpdRender() {
       : `<div class="ku-sub">${why}.<br>Try again, or download it from the release page and install it over this one.</div>`;
     btns = `<button data-a="restart" class="ku-p">Try again</button><button data-a="page">Download page</button>`;
     pill = 'Update not installed — details';
+  } else if (u.kind === 'move') {
+    // (2402) Mac: opened from outside Applications, so updates can't install (macOS runs it from a hidden read-only copy)
+    head = 'Move KHZ PDF Tauri to Applications?';
+    body = `<div class="ku-sub">It’s open from ${escapeHtml(u.translocated ? 'a downloaded copy' : khzMoveWhere(u.path))}. macOS lets it install its updates only from Applications.<br>It closes and opens again from Applications (you’re asked about unsaved documents first).</div>`;
+    btns = `<button data-a="move" class="ku-p">Move to Applications</button><button data-a="later">Not now</button><button data-a="never">Don’t ask again</button>`;
+    pill = 'Move to Applications';
+  } else if (u.kind === 'moving') {
+    head = 'Opening KHZ PDF Tauri from Applications…';
+    body = `<div class="ku-sub">${u.used === 'existing' ? 'Applications already has this version (or newer): that one opens.' : 'Copied into Applications.'} KHZ PDF Tauri closes and opens again from there.${u.leftover ? '<br>Afterwards, delete the copy you opened (Downloads, or where you unzipped it).' : ''}</div>`;
+    pill = 'Moving to Applications…';
+  } else if (u.kind === 'moveerror') {
+    head = 'KHZ PDF Tauri couldn’t be moved';
+    body = `<div class="ku-sub">${escapeHtml(String(u.error || 'The copy failed').replace(/[.\s]+$/, ''))}.<br>Quit KHZ PDF Tauri and drag it into Applications in Finder, then open it from there.</div>`;
+    btns = `<button data-a="reveal" class="ku-p">Show in Finder</button><button data-a="later">Close</button>`;
+    pill = 'Not moved — details';
   } else if (u.kind === 'error') {
     head = `KHZ PDF ${v} could not be downloaded`;
     body = `<div class="ku-sub">${escapeHtml(String(u.error || 'The download stopped').replace(/[.\s]+$/, ''))}.<br>Check the internet connection, then try again.</div>`;
@@ -63924,6 +64550,24 @@ function khzUpdSet(u) {
   khzUpdRender();
 }
 if (window.khzDesktop && window.khzDesktop.onUpdate) window.khzDesktop.onUpdate(khzUpdSet);
+// (2402) Mac desktop app: offered once a start (unless Don't ask again) when it isn't in Applications
+function khzMoveWhere(p) { const m = String(p || '').match(/\/Users\/[^/]+\/([^/]+)/); return m ? m[1] + ' (' + String(p).replace(/^\/Users\/[^/]+/, '~') + ')' : String(p || 'another folder'); }
+async function khzMoveToApps() {
+  const D = window.khzDesktop, at = khzUpd.st || {};
+  let r; try { r = await D.moveToApplications(); } catch (e) { r = { ok: false, reason: String(e && e.message || e) }; }
+  if (r && r.ok && r.already) { khzUpd.hidden = true; khzUpdRender(); return; }
+  khzUpd.hidden = false;
+  khzUpd.st = r && r.ok ? { kind: 'moving', used: r.used, leftover: !!r.leftover } : { kind: 'moveerror', error: r && r.reason, path: (r && r.path) || at.path };
+  khzUpdRender();
+}
+if (window.khzDesktop && window.khzDesktop.appLocation && !window.opener) setTimeout(() => {
+  if (getPref('macMoveAsk', true) === false) return;
+  Promise.resolve(window.khzDesktop.appLocation()).then(L => {
+    if (!L || !L.mac || L.inApps) return;
+    if (khzUpd.st && khzUpd.st.kind !== 'move') return;   // (an update's own panel stays)
+    khzUpd.hidden = false; khzUpd.st = { kind: 'move', path: L.path, translocated: !!L.translocated }; khzUpdRender();
+  }).catch(() => {});
+}, 2500);
 (function () {
   const css = document.createElement('style');
   css.textContent = `#khz-upd{position:fixed;right:16px;bottom:16px;width:340px;max-width:calc(100vw - 32px);background:var(--kt-raised,var(--ac-panel,#fff));color:var(--ac-text,#222);border:1px solid var(--kt-raisedLine,rgba(128,128,128,.35));border-radius:10px;box-shadow:var(--kt-ddShadow,0 6px 24px rgba(0,0,0,.25));font-size:13px;padding:10px 12px 12px}
@@ -66784,7 +67428,10 @@ function khzMoveGuides(ps, annots) {
   khzGuidesClear();
   if (!ps || !annots.length || !annots.every(a => KHZ_GUIDE_TYPES.has(a.type))) return;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const a of annots) { const b = annotBBox(a, ps.vp); if (!b) continue; x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
+  // (2402, Brandon's video: dragging a picture or drawing, the lines stayed where it started — annotBBox gives where it's
+  // drawn, which is its start while the see-through box moves (app293 khzDragStarts); they follow the box, where it's going)
+  const starts = typeof khzDragStarts === 'function' ? khzDragStarts() : null;
+  for (const a of annots) { const b = starts && starts.has(a.id) && a.pts ? bboxOf(a.pts.map(q => ps.vp.convertToViewportPoint(q[0], q[1]))) : annotBBox(a, ps.vp); if (!b) continue; x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
   if (!(x1 >= x0)) return;
   const area = document.getElementById('canvas-area') || ps.wrapper.parentElement, A = area.getBoundingClientRect(), R = ps.wrapper.getBoundingClientRect();
   const line = (vertical, at) => {
@@ -68816,10 +69463,20 @@ addCalibriFonts = async function (doc, ctx) {
   return r;
 };
 // on screen: a field whose font is one of the computer's types in that font (the box you type in)
+// (2402, Brandon's developer report: drawing the fields of the pages that came on screen after a scroll stalled the app
+// ~140 ms at a time — every field went through the whole list of the computer's fonts, built afresh each time. The
+// answer for each font name is remembered until the list of fonts changes: fonts allowed, the font library loaded)
+const khzFfFaceMemo = { sig: '', map: new Map() };
 function khzFfFaceForKey(key) {
   if (!key || typeof khzFaces !== 'function') return null;
   const k = String(key).replace(/^[A-Z]{6}\+/, '');
-  return khzFaces().find(f => f.fd && (khzFfFaceKey(f.fd.postscriptName) === k || f.fd.postscriptName === k)) || null;
+  const sf = typeof sysFonts !== 'undefined' ? sysFonts : {}, size = x => (x && (x.size != null ? x.size : x.length)) || 0;
+  const sig = size(sf.local) + '|' + size(sf.detected) + '|' + size(sf.gf);
+  if (sig !== khzFfFaceMemo.sig) { khzFfFaceMemo.sig = sig; khzFfFaceMemo.map.clear(); }
+  if (khzFfFaceMemo.map.has(k)) return khzFfFaceMemo.map.get(k);
+  const face = khzFaces().find(f => f.fd && (khzFfFaceKey(f.fd.postscriptName) === k || f.fd.postscriptName === k)) || null;
+  khzFfFaceMemo.map.set(k, face);
+  return face;
 }
 // Crimson Pro (SIL OFL 1.1, © 2018 The Crimson Pro Project Authors, https://github.com/Fonthausen/CrimsonPro) — bundled font bytes for app233
 const KHZ_CRIMSON_B64 = {
@@ -69580,8 +70237,20 @@ function khzFontFam(real, styleFamily) {
 // Dancing Script, Caladea, DejaVu Sans… was edited in Helvetica: the letters changed font as soon as you typed. The four
 // families KHZ always has its own stand-in for (Calibri, Arial / Helvetica, Times, Courier and their metric twins
 // Carlito, Liberation, Arimo, Tinos, Cousine) keep it, as before
+// (2402, Brandon's developer report: Edit PDF's background reading of each page that came on screen went through the
+// whole font list for every piece of text — ~650 ms in stalls after a scroll. Each font name's answer is remembered
+// until the font list changes)
+const khzFaceOfPdfFontMemo = { size: -1, map: new Map() };
 function khzFaceOfPdfFont(real) {
   if (!real || typeof faceStyleOf !== 'function' || !faceStyleOf.map || !faceStyleOf.map.size) return null;
+  const M = khzFaceOfPdfFontMemo;
+  if (M.size !== faceStyleOf.map.size || M.of !== faceStyleOf.map) { M.size = faceStyleOf.map.size; M.of = faceStyleOf.map; M.map.clear(); }
+  if (M.map.has(real)) return M.map.get(real);
+  const r = khzFaceOfPdfFontFind(real);
+  M.map.set(real, r);
+  return r;
+}
+function khzFaceOfPdfFontFind(real) {
   const base = String(real).replace(/^[A-Z]{6}\+/, '').replace(/-\d{3,}$/, ''), fam0 = base.split(/[-,]/)[0];
   if (/^(calibri|carlito|arial|arialmt|helvetica|times|timesnewroman|courier|couriernew)/i.test(fam0)) return null;
   const norm = x => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -69621,7 +70290,23 @@ function khzFontInfo(n, fn, styleFamily, known) {
 // → "Calibri", "ArialMT,Bold" → "Arial", "CourierNewPSMT" → "Courier New"); bold and italic show on the B and I buttons.
 // (2026.11.703: until 703 the box showed the file's whole name — "ArialMT,Bold", and "LiberationSans-4525" with the
 //  number the PDF library adds to a font it saves)
+// (2402, Brandon's developer report: 338 ms going through the whole font list each time a name was shown) the name
+// shown for each font is kept; the list is read again when its fonts change (fonts found on the computer, Google fonts)
+const khzPdfFontLabelMemo = { sig: '', map: new Map() };
 function khzPdfFontLabel(real) {
+  let sig = '';
+  try {
+    const fc = typeof FONT_CHOICES !== 'undefined' ? FONT_CHOICES : [], fm = typeof faceStyleOf === 'function' && faceStyleOf.map;
+    sig = fc.length + '|' + (fc.length ? fc[fc.length - 1][1] : '') + '|' + (fm ? fm.size : 0);
+  } catch (e) {}
+  const M = khzPdfFontLabelMemo, k = String(real || '');
+  if (M.sig !== sig) { M.sig = sig; M.map = new Map(); }
+  if (M.map.has(k)) return M.map.get(k);
+  const out = khzPdfFontLabelFind(real);
+  M.map.set(k, out);
+  return out;
+}
+function khzPdfFontLabelFind(real) {
   let s = String(real || '').replace(/^[A-Z]{6}\+/, '');
   if (!s || /^g_d\d/.test(s)) return '';
   s = s.replace(/-\d{3,}$/, '');
@@ -70154,7 +70839,7 @@ function khzWordOk() {
 async function khzHasText() {
   const N = Math.min(state.totalPages || 0, 6); let chars = 0;
   for (let n = 1; n <= N; n++) {
-    try { const tc = await getTextContent(n); chars += tc.items.reduce((s, it) => s + (it.str || '').trim().length, 0); } catch (e) {}
+    try { const tc = await khzWordsText(n); chars += tc.items.reduce((s, it) => s + (it.str || '').trim().length, 0); } catch (e) {}
     if (chars > 40) return true;
   }
   return chars > 40;
@@ -79962,7 +80647,7 @@ function khzImgRemoveCrop(a) {
     const res = await _ica.apply(this, arguments);
     if (a && L && r && a.newImg && a.newImg !== (prev && prev.newImg)) {
       a.cropUndo = { newImg: prev.newImg, fx: (r.x - L.x) / L.w, fy: (r.y - L.y) / L.h, fw: r.w / L.w, fh: r.h / L.h };
-      try { state.history[state.historyIndex] = JSON.stringify(state.annotations); } catch (e) {}
+      try { state.history[state.historyIndex] = khzSnap(state.annotations); } catch (e) {}
     }
     return res;
   };
@@ -81749,8 +82434,14 @@ function khzHomeNeeded(a) {
 function khzHomePrep(a) {
   if (!khzHomeNeeded(a)) return null;
   const k = khzHomeKey(a); if (khzHome.k === k) return khzHome.p;
-  khzHome.k = k; khzHome.c = null;
+  khzHome.k = k; khzHome.c = null; khzHome.over = null;
   const p = (async () => {
+    // (2402) the page engine draws the two layers (below the picture, and what's over it) from its own copy, no rebuild
+    try {
+      const ps0 = state.pages[a.page], e = ps0 && await khzHomeEngine(a, ps0, k);
+      if (khzHome.k !== k) return null;
+      if (e) { khzHome.tiles = e.tiles; khzHome.over = e.over; khzHome.c = e.c; return e.c; }
+    } catch (er) { if (khzHome.k !== k) return null; console.warn('picture layers by the page engine', er); }
     const want = wantedHidden();
     if (want.scans && want.scans.size) return null;   // (a scan cleaned of its words: not this way)
     want.images = new Set(want.images); want.images.add(a.imgKey);
@@ -81770,13 +82461,65 @@ function khzHomePrep(a) {
       if (state.ocConfig) params.optionalContentConfigPromise = Promise.resolve(state.ocConfig);
       await page.render(params).promise;
       if (khzHome.k !== k) return null;
+      // (2402, Brandon's video at 300%: the picture stayed at home while dragged — zoomed in, the page's sharp part lies
+      // over the page picture and this copy, and it still had the picture) the sharp parts on screen are drawn without it too
+      const tiles = [];
+      for (const t of ps.wrapper.querySelectorAll('.page-tile')) {
+        const x = +t.dataset.x, y = +t.dataset.y, w = +t.dataset.w, h = +t.dataset.h, dt = t.width / (w || 1);
+        const tc = document.createElement('canvas'); tc.width = t.width; tc.height = t.height;
+        const tp = { canvasContext: tc.getContext('2d'), viewport: ps.vp, transform: [dt, 0, 0, dt, -x * dt, -y * dt], annotationMode: pdfjsLib.AnnotationMode.ENABLE_STORAGE };
+        if (state.background) tp.background = state.background;
+        if (state.ocConfig) tp.optionalContentConfigPromise = Promise.resolve(state.ocConfig);
+        await page.render(tp).promise;
+        if (khzHome.k !== k) return null;
+        tiles.push({ c: tc, x, y, w, h, key: t.dataset.key });
+      }
+      khzHome.tiles = tiles;
       khzHome.c = c; return c;
     } finally { try { pdf.destroy(); } catch (e) {} }
   })();
   khzHome.p = p; p.catch(e => { console.warn('page without the picture', e); if (khzHome.p === p) { khzHome.k = null; khzHome.p = null; } });
   return p;
 }
-function khzHomeOff() { if (khzHome.ov) { khzHome.ov.remove(); khzHome.ov = null; } }
+// (2402) the two layers by the page engine (KHZ Overclock, app184 layerOver): the page without the picture, and only what
+// the page draws over it on a clear background — from the engine's own copy of the page, as shown, with no rebuild.
+// null where the page isn't drawn by the engine (the copy without the picture is then made the old way, and the
+// moving picture is shown over everything)
+async function khzHomeEngine(a, ps, k) {
+  if (!khzOc.on || khzOc.failed) return null;
+  const de = ps.canvas && ps.canvas._khzDraw; if (!de || !/^Overclock/.test(de.engine)) return null;
+  const page = ps.page, n = a.page, im = ((state.pageImages && state.pageImages[n]) || []).find(o => o.key === a.imgKey); if (!im || !im.ctm || !page._khzDoc) return null;
+  // where the picture is in the copy the engine draws: the file as opened (its own place; a move is an edit), or a
+  // rebuilt copy (page text edited: the file is rebuilt, a moved picture is written at its new place there)
+  // (2402, Brandon's report: on a page with edited text this was skipped, and the picture showed over the text again)
+  let M = im.ctm;
+  if (state.pdfDoc !== state.origDoc) { const ap = state.displayApplied || {}; if (ap.imgIn && ap.imgIn.has(a.imgKey)) { if (ap.imgIn.get(a.imgKey) !== khzImgSig(a)) return null; M = khzImgPlacement(a); } }
+  const q = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => mApply(M, u, v)), xs = q.map(p => p[0]), ys = q.map(p => p[1]), r3 = v => Math.round(v * 1000) / 1000;
+  const tgt = { k: 'img', i: +a.imgKey.split(':')[1], box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map(r3) };
+  const ne = state.khzNE, base = (ne && ne.doc === page._khzDoc && ne.pages[n]) || [];
+  const below = base.filter(e => !(e.k === 'img' && e.i === tgt.i && e.box.every((v, j) => Math.abs(v - tgt.box[j]) <= 1))).concat([{ ...tgt, off: 1 }]);
+  const draw = async (w, h, transform, extra) => {
+    const c = document.createElement('canvas'); c.width = w; c.height = h; c._khzQuiet = true;
+    const params = { canvasContext: c.getContext('2d'), viewport: ps.vp, annotationMode: pdfjsLib.AnnotationMode.ENABLE_STORAGE, _khzOnly: true, ...extra };
+    if (transform) params.transform = transform;
+    if (state.background) params.background = state.background;
+    params.canvasContext.__khzScreen = true;   // (for the screen, like the page's own drawing: the screen copy was drawn by the engine)
+    if (khzOcWhyNot(page, params)) throw new Error('not drawn by the page engine');
+    await khzOcRender(page, params, () => ({ promise: Promise.reject(new Error('page engine only')), cancel() {} }), null, []).promise;
+    if (khzHome.k !== k) throw new Error('changed');
+    return c;
+  };
+  const dpr = ps.canvas.width / ps.vp.width, T = Math.abs(dpr - 1) > 1e-3 ? [dpr, 0, 0, dpr, 0, 0] : null;
+  const [c, over] = await Promise.all([draw(ps.canvas.width, ps.canvas.height, T, { _khzEdits: below }), draw(ps.canvas.width, ps.canvas.height, T, { _khzEdits: base, _khzLayer: tgt })]);
+  const tiles = [];
+  for (const t of ps.wrapper.querySelectorAll('.page-tile')) {
+    const x = +t.dataset.x, y = +t.dataset.y, w = +t.dataset.w, h = +t.dataset.h, dt = t.width / (w || 1), TT = [dt, 0, 0, dt, -x * dt, -y * dt];
+    const [tc, to] = await Promise.all([draw(t.width, t.height, TT, { _khzEdits: below }), draw(t.width, t.height, TT, { _khzEdits: base, _khzLayer: tgt })]);
+    tiles.push({ c: tc, over: to, x, y, w, h, key: t.dataset.key });
+  }
+  return { c, over, tiles };
+}
+function khzHomeOff() { if (khzHome.ov) { khzHome.ov.remove(); khzHome.ov = null; } (khzHome.ovTiles || []).forEach(o => o.remove()); khzHome.ovTiles = []; (khzHome.ovOver || []).forEach(o => o.remove()); khzHome.ovOver = []; khzHome.ghost = null; }
 // shown while the drag lasts (and after it until the page itself is drawn again with the picture at its new spot)
 function khzHomeShow(a) {
   const ps = state.pages[a.page]; if (!ps || !ps.canvas || !khzHome.c || khzHome.k !== khzHomeKey(a)) return false;
@@ -81787,6 +82530,37 @@ function khzHomeShow(a) {
   ov.className = 'page-canvas khz-home-ov'; ov.style.cssText = cs; ov._for = a.id; ov._page = ps.n;
   Object.assign(ov.style, { position: 'absolute', left: ps.canvas.offsetLeft + 'px', top: ps.canvas.offsetTop + 'px', width: ps.canvas.offsetWidth + 'px', height: ps.canvas.offsetHeight + 'px', pointerEvents: 'none' });
   ps.canvas.after(ov); khzHome.ov = ov; khzHome.n++;
+  // the sharp parts on screen (zoomed in): each covered by its copy without the picture; one drawn since (scrolled) gets
+  // the whole-page copy over it instead, less sharp until the drag ends
+  khzHome.ovTiles = [];
+  let last = null;
+  ps.wrapper.querySelectorAll('.page-tile').forEach(t => {
+    const m = (khzHome.tiles || []).find(q => q.key === t.dataset.key && q.x === +t.dataset.x && q.y === +t.dataset.y && q.w === +t.dataset.w && q.h === +t.dataset.h);
+    if (!m) { last = t; return; }
+    const o = document.createElement('canvas'); o.width = m.c.width; o.height = m.c.height; o.getContext('2d').drawImage(m.c, 0, 0);
+    o.className = 'page-tile-home khz-home-ov'; o._for = a.id; o._page = ps.n; o._m = m;
+    Object.assign(o.style, { position: 'absolute', left: t.style.left, top: t.style.top, width: t.style.width, height: t.style.height, pointerEvents: 'none' });
+    t.after(o); khzHome.ovTiles.push(o);
+  });
+  if (last) last.after(ov);
+  // (2402) what the page draws over the picture, on top of the moving picture (khzHomeEngine): the picture moves at its
+  // own level, the text over it stays over it, like Acrobat
+  khzHome.ovOver = []; khzHome.ghost = null;
+  if (khzHome.over) {
+    let at = ov; khzHome.ovTiles.forEach(o => { if (at.compareDocumentPosition(o) & Node.DOCUMENT_POSITION_FOLLOWING) at = o; });
+    const gs = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    gs.setAttribute('width', ps.vp.width); gs.setAttribute('height', ps.vp.height); gs.setAttribute('class', 'khz-home-ov khz-home-pic');
+    Object.assign(gs.style, { position: 'absolute', left: ps.canvas.offsetLeft + 'px', top: ps.canvas.offsetTop + 'px', overflow: 'visible', pointerEvents: 'none' });
+    const oc = document.createElement('canvas'); oc.width = khzHome.over.width; oc.height = khzHome.over.height;
+    const g = oc.getContext('2d'); g.drawImage(khzHome.over, 0, 0);
+    const kk = oc.width / ps.vp.width, sharp = [];
+    khzHome.ovTiles.forEach(o => { const m = o._m; if (!m || !m.over) return; g.clearRect(m.x * kk, m.y * kk, m.w * kk, m.h * kk);   // (the sharp copy shows there)
+      const t = document.createElement('canvas'); t.width = m.over.width; t.height = m.over.height; t.getContext('2d').drawImage(m.over, 0, 0);
+      t.className = 'khz-home-ov'; Object.assign(t.style, { position: 'absolute', left: o.style.left, top: o.style.top, width: o.style.width, height: o.style.height, pointerEvents: 'none' }); sharp.push(t); });
+    oc.className = 'khz-home-ov'; oc.style.cssText = cs; Object.assign(oc.style, { position: 'absolute', left: ps.canvas.offsetLeft + 'px', top: ps.canvas.offsetTop + 'px', width: ps.canvas.offsetWidth + 'px', height: ps.canvas.offsetHeight + 'px', pointerEvents: 'none', background: 'transparent' });
+    at.after(gs, oc, ...sharp);
+    khzHome.ovOver = [gs, oc, ...sharp]; khzHome.ghost = gs;
+  }
   return true;
 }
 {
@@ -81807,6 +82581,20 @@ function khzHomeShow(a) {
   }, { passive: true });
   const _sel = selectAnnot;
   selectAnnot = function (id) { const r = _sel.apply(this, arguments); try { const a = state.annotations.find(x => x.id === id); if (a && a.type === 'page-image') khzHomePrep(a); } catch (e) {} return r; };
+  // (2402) the moving picture between the two layers (khzHomeShow), not over everything
+  const _og = overlayGeometry;
+  overlayGeometry = function (n, vp) {
+    const s = khzDragStarts();
+    if (s.size) state.annotations.forEach(a => { if (a.page === n && s.has(a.id) && a.type === 'page-image' && !(khzHome.ov && khzHome.ov._for === a.id)) { try { khzHomeShow({ ...a, pts: s.get(a.id) }); } catch (e) {} } });
+    const out = _og.apply(this, arguments);
+    const gs = khzHome.ghost;
+    if (gs && gs.isConnected && khzHome.ov && khzHome.ov._page === n && s.has(khzHome.ov._for)) {
+      while (gs.firstChild) gs.removeChild(gs.firstChild);
+      gs.setAttribute('width', vp.width); gs.setAttribute('height', vp.height);
+      for (let i = out.length - 1; i >= 0; i--) if (out[i].ghost) { const p = out.splice(i, 1)[0]; try { drawPrimSVG(p, gs); } catch (e) {} }
+    }
+    return out;
+  };
   // while dragging: the copy without the picture over the page (then the page's own picture needn't be whited out)
   const _pm = pendingMasks;
   pendingMasks = function (n) {
@@ -84847,6 +85635,152 @@ khzFpRestrict = (prev => async function (cbox) {
   if (typeof updateTitle === 'function') updateTitle();
   toast('Security removed. Save to apply it.');
 })(khzFpRestrict);
+// ================================================================
+//  (2026.11.2402, Brandon: Easy_Keto_Carnivore_Cookbook.pdf — 516 pages, Prepare Form found 5,584 fields, then the app
+//  froze; and going back into Prepare Form after closing it froze it for 107 s) A FORM'S FIELDS ARE FOUND BY NAME IN
+//  THE SAME TIME HOWEVER MANY THERE ARE
+//  The PDF library finds a field by its name by going through every field of the form, and does the same when it makes
+//  a field (to check the name isn't taken). Every part of the app that goes through fields by name (writing them on a
+//  save, reading their properties for Prepare Form, values after Clear Form / Import Data, scripts, barcodes) took a
+//  time that grew with the square of the number of fields: 137 s for the first save, 107 s to go back into Prepare Form.
+//  Every form the app gets from a document (doc.getForm()) keeps a list of its fields by name, made once when it's
+//  first needed: a field is looked up in it, a new field goes into it, a removed one comes out of it. A field found
+//  under a name it no longer has makes the list again; the app's own renames (Rename, Create Multiple Copies, one box
+//  of a field renamed on its own, same-named fields of combined files) call khzFormIdxDrop() so the list is made again.
+//  A new field whose name has no dots is made directly at the top of the form (the name is known to be free from the
+//  list); a name with dots (date.0.0) still goes through the library, which makes its branches.
+// ================================================================
+let khzFormGen = 0;   // (bumped by every rename the app makes: lists made before it are made again)
+function khzFormIdxOn(form) {
+  if (!form || form._khzIdx) return false;
+  const L = PDFLib, own = Object.prototype.hasOwnProperty;
+  const S = { idx: null, gen: 0 };
+  const build = () => { S.gen = khzFormGen; S.idx = new Map(); for (const f of form.getFields()) { try { const n = f.getName(); if (!S.idx.has(n)) S.idx.set(n, f); } catch (e) {} } };
+  const orig = {};
+  const put = (k, fn) => { orig[k] = own.call(form, k) ? form[k] : undefined; const base = form[k]; form[k] = function () { return fn.call(this, base, ...arguments); }; };
+  const fresh = () => { if (!S.idx || S.gen !== khzFormGen) build(); };
+  put('getFieldMaybe', function (base, name) {
+    fresh();
+    const f = S.idx.get(name);
+    if (!f) return undefined;
+    try { if (f.getName() === name) return f; } catch (e) {}
+    build(); return S.idx.get(name);   // (renamed by a way the list wasn't told about)
+  });
+  put('removeField', function (base, f) {
+    const r = base.call(this, f);
+    if (S.idx) { for (const [n, g] of S.idx) if (g === f) { S.idx.delete(n); break; } }
+    return r;
+  });
+  const KIND = { createTextField: ['PDFAcroText', 'PDFTextField'], createCheckBox: ['PDFAcroCheckBox', 'PDFCheckBox'], createRadioGroup: ['PDFAcroRadioButton', 'PDFRadioGroup'],
+    createDropdown: ['PDFAcroComboBox', 'PDFDropdown'], createOptionList: ['PDFAcroListBox', 'PDFOptionList'], createButton: ['PDFAcroPushButton', 'PDFButton'] };
+  Object.entries(KIND).forEach(([k, [acroK, apiK]]) => put(k, function (base, name) {
+    const Acro = L[acroK], Api = L[apiK];
+    let f;
+    if (typeof name === 'string' && name && !name.includes('.') && Acro && Acro.create && Api && Api.of) {
+      fresh();
+      if (this.getFieldMaybe(name)) return base.call(this, name);   // (taken: the library says so, as before)
+      const a = Acro.create(this.doc.context);
+      a.setPartialName(name);
+      this.acroForm.addField(a.ref);
+      f = Api.of(a, a.ref, this.doc);
+    } else { f = base.call(this, name); S.idx = null; }
+    if (S.idx && f) S.idx.set(name, f);
+    return f;
+  }));
+  form._khzIdx = { orig, drop: () => { S.idx = null; } };
+  return true;
+}
+// a field was renamed (by the app, writing T itself): every list is made again when it's next needed
+function khzFormIdxDrop() { khzFormGen++; }
+// every form the app gets from a document has the list (pdf-lib's getForm hands back the same form each time)
+if (typeof PDFLib !== 'undefined' && PDFLib.PDFDocument && PDFLib.PDFDocument.prototype.getForm) {
+  const _gf = PDFLib.PDFDocument.prototype.getForm;
+  PDFLib.PDFDocument.prototype.getForm = function () { const f = _gf.apply(this, arguments); try { khzFormIdxOn(f); } catch (e) {} return f; };
+}
+// ================================================================
+//  (2026.11.2402, Brandon's Acrobat videos 2026-11-25 04:58 and 05:00: Prepare Form on the 1,047-page cookbook) PAGE PASS
+//  Acrobat's progress for a job that goes through every page: the document stays in view and a black panel at the
+//  bottom right of the document area shows a bar (blue on white) with × and "Page Pass: page 598 of 1047"; after the
+//  last page, the bar full and "Finalize the document" while the result is put together. × stops the pass.
+//  Measured on the video (Acrobat's 46 px toolbar = KHZ's 52 px, ×1.13): panel 562 × 105, 9 px from the scroll bar and
+//  6 px from the bottom; bar 6 px high at 29 px from the top, 24 px in, ending 59 px from the right; × light grey
+//  12 px at 528 px; bold white 15 px text (its width matches), its capitals at 63 px. Bar blue #2876c2 (Acrobat's blue).
+//  While it runs the rest of the window doesn't take clicks or keys (Acrobat's busy pointer).
+// ================================================================
+let khzPassCur = null;
+function khzPassNow() { return khzPassCur; }
+function khzPagePass(total) {
+  if (khzPassCur) khzPassCur.close();
+  const st = $('khz-pass-css') || (() => {
+    const s = document.createElement('style'); s.id = 'khz-pass-css';
+    s.textContent = `#khz-pass-block { position:fixed; inset:0; z-index:99990; cursor:progress; background:transparent; }
+      #khz-pass { position:fixed; z-index:99991; width:562px; height:105px; box-sizing:border-box; background:#000; color:#fff; cursor:default;
+        font:700 15px/1 "Segoe UI", system-ui, sans-serif; }
+      #khz-pass .kp-track { position:absolute; left:24px; right:59px; top:29px; height:6px; background:#fff; }
+      #khz-pass .kp-bar { height:100%; width:0; background:#2876c2; }
+      #khz-pass .kp-x { position:absolute; right:14px; top:20px; width:24px; height:24px; border:0; padding:0; background:none; color:#c4c4c4; cursor:pointer; }
+      #khz-pass .kp-x svg { width:12px; height:12px; }
+      #khz-pass .kp-x:hover { color:#fff; }
+      #khz-pass .kp-t { position:absolute; left:24px; top:59px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; right:24px; }`;
+    document.head.appendChild(s); return s;
+  })();
+  const block = document.createElement('div'); block.id = 'khz-pass-block';
+  const el = document.createElement('div'); el.id = 'khz-pass'; el.setAttribute('role', 'progressbar'); el.setAttribute('aria-valuemin', '0'); el.setAttribute('aria-valuemax', String(total));
+  el.innerHTML = `<div class="kp-track"><div class="kp-bar"></div></div><button class="kp-x" title="Cancel"><svg viewBox="0 0 12 12"><path d="M1 1l10 10M11 1L1 11" stroke="currentColor" stroke-width="1.6"/></svg></button><div class="kp-t"></div>`;
+  // at the bottom right of the document area, clear of its scroll bar
+  const place = () => {
+    const a = $('canvas-area'); if (!a) { el.style.right = '20px'; el.style.bottom = '20px'; return; }
+    const r = a.getBoundingClientRect(), sb = a.offsetWidth - a.clientWidth;
+    el.style.left = Math.max(r.left + 4, r.right - sb - 9 - 562) + 'px';
+    el.style.top = (r.bottom - 6 - 105) + 'px';
+  };
+  place(); window.addEventListener('resize', place);
+  const keys = e => { if (e.key === 'Escape') { P.cancel(); } e.stopPropagation(); e.preventDefault(); };
+  document.addEventListener('keydown', keys, true);
+  document.body.append(block, el);
+  const bar = el.querySelector('.kp-bar'), txt = el.querySelector('.kp-t');
+  const P = {
+    cancelled: false,
+    set(n) { bar.style.width = (100 * Math.min(1, n / Math.max(1, total))) + '%'; txt.textContent = `Page Pass: page ${n} of ${total}`; el.setAttribute('aria-valuenow', String(n)); },
+    finalize() { bar.style.width = '100%'; txt.textContent = 'Finalize the document'; },
+    cancel() { P.cancelled = true; txt.textContent = 'Stopping…'; },
+    close() {
+      if (khzPassCur === P) khzPassCur = null;
+      window.removeEventListener('resize', place); document.removeEventListener('keydown', keys, true);
+      el.remove(); block.remove();
+    }
+  };
+  el.querySelector('.kp-x').onclick = () => P.cancel();
+  P.set(0);
+  khzPassCur = P;
+  return P;
+}
+
+// ================================================================
+//  (2402) Edit PDF: resizing a picture shows its size by the pointer, like Acrobat — a small yellow label
+//  "Width: 2.237 in / Height: 1.674 in" that follows the drag and goes when the mouse is let go
+// ================================================================
+{
+  let tip = null;
+  const hide = () => { if (tip) { tip.remove(); tip = null; } };
+  const _dsSize = dragSelected;
+  dragSelected = function (d, ps, vx, vy, e) {
+    const r = _dsSize.apply(this, arguments);
+    try {
+      const a = d && d.annot;
+      if (!(d && d.mode === 'handle' && d.moved && state.drag === d && d.handle && d.handle.kind === 'b' && a && a.type === 'page-image' && a.pts && e)) return r;
+      const b = bboxOf(a.pts), f = v => (v / 72).toFixed(3);
+      if (!tip) { tip = document.createElement('div'); tip.className = 'khz-size-tip'; document.body.appendChild(tip); }
+      tip.textContent = `Width: ${f(b.w)} in\nHeight: ${f(b.h)} in`;
+      Object.assign(tip.style, { left: (e.clientX + 14) + 'px', top: (e.clientY + 16) + 'px', zIndex: typeof topZ === 'function' ? topZ() : 9000 });
+    } catch (er) {}
+    return r;
+  };
+  window.addEventListener('mouseup', hide, true); window.addEventListener('blur', hide);
+  const st = document.createElement('style');
+  st.textContent = '.khz-size-tip{position:fixed;pointer-events:none;white-space:pre;background:#ffffe1;color:#000;border:1px solid #767676;font:11px/1.3 Segoe UI,system-ui,sans-serif;padding:2px 5px;box-shadow:1px 1px 3px rgba(0,0,0,.25)}';
+  document.head.appendChild(st);
+}
 </script>
 </body>
 </html>
