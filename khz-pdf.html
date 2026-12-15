@@ -4537,8 +4537,14 @@ function annotGeometry(a, vp, forPdf) {
       const bIn = a.type === 'textbox' && a.borderW > 0 && a.borderColor !== null ? a.borderW : 0;
       const pad = apL ? 0 : (a.pad !== undefined ? a.pad : (a.type === 'stamp' ? 6 : a.type === 'textbox' ? 1 : 4)) + bIn;   // (a text box: 1 pt inside its border, like Acrobat)
       // (a text comment — Acrobat's typewriter text — never wraps: a line breaks only where Enter was pressed, app303)
-      const maxW = a.type === 'textbox' ? (typeof khzTwNoWrap === 'function' && khzTwNoWrap(a) ? 1e6 : Math.max(1, box.w / s - pad * 2 - (apL ? a.apX * 2 : 0))) : (a.type === 'stamp' ? 0 : 220);
-      const lines = wrapText(a.text, fs, maxW * (a.wrapSlack || 1), bold, a.family);
+      // (2026.12: the file's own left inset only for text set from the left: in a centred or right-set box the first line's
+      //  offset is where centring put it — 22.6 pt in a 82.8 pt "NEC 110.26 / Working space" box — and taken as an inset
+      //  on both sides it left 35 pt to wrap in: narrowing the box wrapped "Working space" and broke "110.26" long before
+      //  Acrobat does. Measured in the box's own weight too: its runs say bold)
+      const apX = apL ? ((!a.align || a.align === 'left') ? a.apX : bIn + 1) : 0;   // (centred: Acrobat's 2 pt inside a 1 pt border)
+      const runBold = bold || (Array.isArray(a.runs) && a.runs.length > 0 && a.runs.every(r => r.s && r.s.bold));
+      const maxW = a.type === 'textbox' ? (typeof khzTwNoWrap === 'function' && khzTwNoWrap(a) ? 1e6 : Math.max(1, box.w / s - pad * 2 - apX * 2)) : (a.type === 'stamp' ? 0 : 220);
+      const lines = wrapText(a.text, fs, maxW * (a.wrapSlack || 1), runBold, a.family);
       const natW = Math.max(...lines.map(l => textWidth(l, fs, bold, a.family)), 10) + pad * 2;
       const lhPt = fs * 1.2 * (a.lsMul || 1);   // Line spacing (Add Text Comment palette): a multiple of the usual 1.2
       const natH = lines.length * lhPt + pad * 2;
@@ -4556,7 +4562,10 @@ function annotGeometry(a, vp, forPdf) {
       if (a.fill !== undefined) { styles.bg = a.fill; styles.bgOpacity = undefined; }   // imported Acrobat text boxes
       if (a.borderW !== undefined) { styles.border = a.borderW > 0 ? (a.borderColor || '#000000') : null; styles.borderWidth = a.borderW; }
       if (apL && !a.userW && !a.boxSized) { const tH = a.apTop + (lines.length - 1) * apLh + fs * 0.3; if (tH * s > h) h = tH * s; }
-      return [richPrim({ k: 'text', x, y, w, h, lines, size: fs * s, pad: pad * s, ...(apL ? { ix: a.apX * s, lh: apLh * s } : a.lsMul ? { lh: lhPt * s } : {}), bold, italic: !!a.italic, family: a.family, align: a.type === 'textbox' ? a.align : undefined, base: a.type === 'textbox' ? (apL ? a.apTop / fs : khzTbBase(a, fs)) : undefined, fitW: a.type === 'textbox' && !a.runs && !((a.userW || a.boxSized) && typeof khzTwNoWrap === 'function' && khzTwNoWrap(a)), ...styles, borderWidth: (styles.borderWidth || 1) * s, ...(bIn ? { border: null } : {}) }, a, s)].concat(bIn && styles.border ? [{ k: 'poly', pts: [[x + bIn * s / 2, y + bIn * s / 2], [x + w - bIn * s / 2, y + bIn * s / 2], [x + w - bIn * s / 2, y + h - bIn * s / 2], [x + bIn * s / 2, y + h - bIn * s / 2]], stroke: styles.border, width: bIn * s, join: 'miter' }] : []);
+      const P0 = [richPrim({ k: 'text', x, y, w, h, lines, size: fs * s, pad: pad * s, ...(apL ? { ix: apX * s, lh: apLh * s } : a.lsMul ? { lh: lhPt * s } : {}), bold, italic: !!a.italic, family: a.family, align: a.type === 'textbox' ? a.align : undefined, base: a.type === 'textbox' ? (apL ? a.apTop / fs : khzTbBase(a, fs)) : undefined, fitW: a.type === 'textbox' && !a.runs && !((a.userW || a.boxSized) && typeof khzTwNoWrap === 'function' && khzTwNoWrap(a)), ...styles, borderWidth: (styles.borderWidth || 1) * s, ...(bIn ? { border: null } : {}) }, a, s)].concat(bIn && styles.border ? [{ k: 'poly', pts: [[x + bIn * s / 2, y + bIn * s / 2], [x + w - bIn * s / 2, y + bIn * s / 2], [x + w - bIn * s / 2, y + h - bIn * s / 2], [x + bIn * s / 2, y + h - bIn * s / 2]], stroke: styles.border, width: bIn * s, join: 'miter' }] : []);
+      // (2026.12: the height its text needs, for sizing it by its handles — app92 keeps the box no shorter than that)
+      { const tH = apL ? (a.apTop + (lines.length - 1) * apLh + fs * 0.3 + bIn + 1) * s : natH * s; P0.forEach(q => { if (q && (q.k === 'rich' || q.k === 'text') && !(q.needH > 0)) q.needH = tH; }); }
+      return P0;
     }
     case 'text-edit': {
       // white-out of the original line + replacement text at the same baseline/size
@@ -4757,10 +4766,35 @@ function renderPageAnnots(n, preview) {
       const toV = (u, v) => { const [x, y] = mApply(c.ctm, u, v); return ps.vp.convertToViewportPoint(x, y); };
       const p00 = toV(0, 1), p10 = toV(1, 1), p01 = toV(0, 0);
       khzWhiteFilter();
-      svgEl('image', { x: 0, y: 0, width: 1, height: 1, href, preserveAspectRatio: 'none', filter: 'url(#khz-white-sil)', transform: `matrix(${[p10[0] - p00[0], p10[1] - p00[1], p01[0] - p00[0], p01[1] - p00[1], p00[0], p00[1]].join(' ')})` }, mg);
+      const tf = `matrix(${[p10[0] - p00[0], p10[1] - p00[1], p01[0] - p00[0], p01[1] - p00[1], p00[0], p00[1]].join(' ')})`;
+      // (2026.12: filled from the page picture round it inside the picture's own shape, not white — a moved picture on a
+      //  coloured drawing left a white shape where it was until the page was drawn again)
+      if (typeof khzCoverPatch === 'function') {
+        const vb = bboxOf([[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => toV(u, v)));
+        const key = 'img|' + c.imgKey + '|' + [vb.x, vb.y, vb.w, vb.h].map(v => Math.round(v * 10)).join(',') + '|' + (ps.renderedKey || '');
+        ps._khzPatch = ps._khzPatch || new Map();
+        let pt = ps._khzPatch.get(key); if (pt === undefined) { pt = khzCoverPatch(ps, vb); ps._khzPatch.set(key, pt); if (ps._khzPatch.size > 200) ps._khzPatch.delete(ps._khzPatch.keys().next().value); }
+        if (pt) {
+          const id = 'khzpm' + (++khzCoverPatch.n || (khzCoverPatch.n = 1));
+          const mk = svgEl('mask', { id, maskUnits: 'userSpaceOnUse', x: vb.x - 1, y: vb.y - 1, width: vb.w + 2, height: vb.h + 2 }, mg);
+          svgEl('image', { x: 0, y: 0, width: 1, height: 1, href, preserveAspectRatio: 'none', filter: 'url(#khz-white-sil)', transform: tf }, mk);
+          svgEl('image', { x: pt.x, y: pt.y, width: pt.w, height: pt.h, href: pt.href, preserveAspectRatio: 'none', mask: `url(#${id})` }, mg);
+          return;
+        }
+      }
+      svgEl('image', { x: 0, y: 0, width: 1, height: 1, href, preserveAspectRatio: 'none', filter: 'url(#khz-white-sil)', transform: tf }, mg);
       return;
     }
-    drawPrimSVG({ k: 'poly', pts: rectPts(bboxOf(c.map(p => ps.vp.convertToViewportPoint(p[0], p[1])))), fill: '#ffffff' }, mg);
+    const vb = bboxOf(c.map(p => ps.vp.convertToViewportPoint(p[0], p[1])));
+    // (page text: filled from the page picture round it, khzCoverPatch — white showed on coloured pages. Kept for as long as
+    //  the same cover is wanted, so redrawing the markups doesn't make it again)
+    if (c.text && typeof khzCoverPatch === 'function') {
+      const key = [vb.x, vb.y, vb.w, vb.h].map(v => Math.round(v * 10)).join(',') + '|' + (ps.renderedKey || '');
+      ps._khzPatch = ps._khzPatch || new Map();
+      let pt = ps._khzPatch.get(key); if (pt === undefined) { pt = khzCoverPatch(ps, vb); ps._khzPatch.set(key, pt); if (ps._khzPatch.size > 200) ps._khzPatch.delete(ps._khzPatch.keys().next().value); }
+      if (pt) { svgEl('image', { x: pt.x, y: pt.y, width: pt.w, height: pt.h, href: pt.href, preserveAspectRatio: 'none' }, mg); return; }
+    }
+    drawPrimSVG({ k: 'poly', pts: rectPts(vb), fill: '#ffffff' }, mg);
   });
   drawEditOutlines(n, svg);
   const list = state.annotations.filter(a => a.page === n);
@@ -4813,6 +4847,7 @@ function nearStroke(p, x, y) {
 // fields, a locked scan never…). A rule is (annotation, page) => true when that item can't be picked right now.
 const HIT_SKIP = [];
 function hitPickable(a, n) { return !HIT_SKIP.some(f => f(a, n)); }
+function khzInPoly(pts, x, y) { let c = false; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const [xi, yi] = pts[i], [xj, yj] = pts[j]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi || 1e-9) + xi) c = !c; } return c; }
 function hitTest(n, vx, vy) {
   const ps = state.pages[n];
   const layer = t => t === 'page-image' ? 0 : t === 'text-block' ? 1 : 2;
@@ -4822,8 +4857,13 @@ function hitTest(n, vx, vy) {
     if (!b || vx < b.x || vx > b.x + b.w || vy < b.y || vy > b.y + b.h) continue;
     // lines/outlines: only count clicks near the stroke itself (like Acrobat)
     const prims = annotGeometry(list[i], ps.vp);
+    // (2026.12: an arrow — its line and its filled head — counts only near the line or on the head, like Acrobat: before, its
+    //  filled head made the whole box round the arrow clickable, and a long slanting arrow took clicks meant for the arrows
+    //  under it)
     const strokeOnly = prims.length && prims.every(p => p.k === 'line' || (p.k === 'poly' && !p.fill));
+    const lineShape = !strokeOnly && prims.length && prims.some(p => p.k === 'line') && prims.every(p => p.k === 'line' || (p.k === 'poly' && p.fill && (() => { const pb = bboxOf(p.pts); return pb.w * pb.h < 0.25 * b.w * b.h || pb.w < 40 && pb.h < 40; })()));
     if (strokeOnly && !prims.some(p => nearStroke(p, vx, vy))) continue;
+    if (lineShape && !prims.some(p => nearStroke(p, vx, vy) || (p.k === 'poly' && khzInPoly(p.pts, vx, vy)))) continue;
     return { annot: list[i], box: b };
   }
   return null;
@@ -5487,6 +5527,10 @@ async function importNativeAnnots() {
                 fill: rgbHex(d.color), borderW: raw.width, borderColor: raw.strokeColor || raw.apStroke || rgbHex(da.fontColor) || '#000000', pad: raw.width > 0 ? 1 : 0,   // (+ the border itself, app2: Acrobat's text sits 2 pt in with a 1 pt border)
                 family: /calibri/i.test(raw.font + ' ' + (da.fontName || '')) ? 'calibri' : 'sans' };
           if (raw.it === 'FreeTextTypewriter') a.tw = true;   // Acrobat's Add Text Comment (typewriter) text, not a text box (app284)
+          // (2026.12.602) its colour (/C) isn't a fill: Acrobat draws typed text with nothing behind it and shows that colour
+          // only as the shade while you type in it (survey "Outswing Gate", /C black: the box went solid black over black
+          // letters once KHZ drew it, and was saved that way). Kept as the typing shade, and written back as /C
+          if (a.tw && a.fill) { a.twShade = a.fill; a.fill = null; }
           // (a box with a border or a fill keeps its size even when its text is bigger — the rest is hidden, like Acrobat, app285)
           else if (raw.width > 0 || a.fill) a.boxSized = true;
           // keep the text where the file's own appearance puts it (Bluebeam etc. place it lower than Acrobat's top margin)
@@ -5512,7 +5556,23 @@ async function importNativeAnnots() {
           }
           // (one line in the file's appearance: line to line from its default look, as Acrobat types more lines)
           if (a.apTop !== undefined && !a.apLh && raw.daTL > 1 && raw.daTL < (a.fontSize || 12) * 3) a.apLh = raw.daTL;
+          // (2026.12.602) a box turned on its own, not with the page: Acrobat's Add Text made on a page turned for the moment
+          // and turned back ("Outswing Gate" on a survey, /Rotate 90 on an upright page). It's a turned text box (a.rot,
+          // app92: drawn, picked, typed in and saved turned, like Acrobat), its box the straight one about the same middle.
+          // KHZ took the box as upright, so clicking into it laid the text out across the turned box: sideways
+          { const pr = (((ps.origPage && ps.origPage.rotate) || 0) % 360 + 360) % 360, t = raw.rotate ? ((raw.rotate - pr) % 360 + 360) % 360 : 0;
+            if (!raw.cl && t && t % 90 === 0) {
+              a.rot = (360 - t) % 360;
+              if (t % 180) { const cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2, hw = Math.abs(r[3] - r[1]) / 2, hh = Math.abs(r[2] - r[0]) / 2;
+                a.pts = [[cx - hw, cy + hh], [cx + hw, cy - hh]]; }
+            } }
           if (raw.rc && typeof khzRcToRuns === 'function') try { const R = khzRcToRuns(raw.rc, raw.ds, a); if (R) { a.text = R.text; if (R.runs) a.runs = R.runs; if (R.align) a.align = R.align; } } catch (e) { console.warn('rich text', e); }
+          // (2026.12) the box's letters are the size its rich text says, when it says one size for all of them: Acrobat drew
+          // the appearance at 8 pt in a frame it then scaled up to the box (a page scaled ×1.29), so the default appearance's
+          // 8 pt isn't the size Acrobat works with — 10.35 pt is. Taken as 8 with runs of 10.35, the lines were laid out
+          // 8 pt apart and the last one dropped onto the box's border once KHZ drew it (dragged, "NEC 110.26 / Working space")
+          if (Array.isArray(a.runs) && a.runs.length) { const sz = a.runs.map(r => r.s && r.s.fontSize).filter(v => v > 0);
+            if (sz.length === a.runs.length && sz.every(v => Math.abs(v - sz[0]) < 0.01) && Math.abs(sz[0] - (a.fontSize || 12)) > 0.2) { a.fontSize = sz[0]; a.runs = a.runs.map(r => { const t = { ...r, s: { ...r.s } }; delete t.s.fontSize; return t; }); } }
           if (raw.cl) {   // Text Callout: arrow point + text box (box = Rect minus RD)
             const rd = raw.rd || [0, 0, 0, 0];
             a.type = 'callout'; a.tip = [raw.cl[0], raw.cl[1]]; if (raw.cl.length === 6) a.knee = [raw.cl[2], raw.cl[3]];
@@ -5914,10 +5974,12 @@ async function writeNativeAnnot(doc, lp, a, vp1, rot, mainCtx) {
       dict.DA = PDFLib.PDFString.of(`/Helv ${a.fontSize || 12} Tf ${fr.toFixed(3)} ${fg.toFixed(3)} ${fb.toFixed(3)} rg`);
       const fill = a.fill !== undefined ? a.fill : (a.type === 'text-comment' ? '#ffffc8' : '#ffffff');
       if (fill) dict.C = hexToRgb01(fill); else delete dict.C;
+      if (!fill && a.tw && a.twShade) dict.C = hexToRgb01(a.twShade);   // (2026.12.602: typed text's own colour, the shade Acrobat types on)
       dict.BS = { W: a.borderW !== undefined ? a.borderW : 1, S: 'S' };
       if (a.borderColor && a.borderW !== 0) { const [br, bg, bb] = hexToRgb01(a.borderColor); dict.DA = PDFLib.PDFString.of(`/Helv ${a.fontSize || 12} Tf ${fr.toFixed(3)} ${fg.toFixed(3)} ${fb.toFixed(3)} rg ${br.toFixed(3)} ${bg.toFixed(3)} ${bb.toFixed(3)} RG`); }
       if (typeof khzRunsToRc === 'function') { const rc = khzRunsToRc(a); dict.RC = H(rc.rc); dict.DS = H(rc.ds); }   // rich text, so Acrobat (and this app) rebuild it with its bold, colours and fonts
-      if (rot) dict.Rotate = rot;
+      { const own = a.rot && Math.abs(a.rot % 90) < 0.01 ? ((360 - Math.round(a.rot)) % 360 + 360) % 360 : 0, R = ((rot || 0) + own) % 360;   // (2026.12.602: and its own quarter turn, as Acrobat writes it)
+        if (R) dict.Rotate = R; }
       // a text comment (Add Text Comment, no border) is saved as Acrobat's typewriter text, so Acrobat opens it as a
       // Text Comment with its own toolbar — without it Acrobat took it for a text box (app284)
       if (a.type === 'textbox' && a.origin !== 'fill-sign' && typeof khzTypewriter === 'function' && khzTypewriter(a)) dict.IT = PDFLib.PDFName.of('FreeTextTypewriter');
@@ -6031,6 +6093,36 @@ const fmtNum = v => { const s = (+v.toFixed(5)).toString(); return s === '-0' ? 
 function bytesToLatin1(u8) { let s = ''; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); return s; }
 function latin1ToBytes(s) { const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i) & 255; return u; }
 
+// (2026.12.602) the letters a text-show operator draws, read from its strings: "(F1 - ) Tj" → "F1 - ". Text drawn in
+// pieces of different colours from one starting point ("0 0 1 rg (F1 - ) Tj 0 0 0 rg (Existing…) Tj") is recorded at that
+// point, since the pen's advance needs the font's widths; the letters tell where each piece's colour starts (app130).
+// Hex strings are read a byte a letter (simple fonts); two-byte fonts give letters that don't match, and the colour
+// pass falls back to positions. null when nothing could be read.
+function khzShownText(seg) {
+  if (!seg || seg.length > 20000) return null;
+  let out = '', any = false;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (c === '(') {
+      any = true; let d = 1; i++;
+      for (; i < seg.length; i++) {
+        const ch = seg[i];
+        if (ch === '\\') { const nx = seg[++i]; if (nx === undefined) break;
+          if (/[0-7]/.test(nx)) { let o = nx; while (o.length < 3 && /[0-7]/.test(seg[i + 1] || '')) o += seg[++i]; out += String.fromCharCode(parseInt(o, 8) & 255); }
+          else if (nx === '\r' || nx === '\n') { if (nx === '\r' && seg[i + 1] === '\n') i++; }
+          else out += ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' })[nx] || nx;
+          continue; }
+        if (ch === '(') d++; else if (ch === ')' && !--d) break;
+        out += ch;   // (balanced brackets inside are letters too)
+      }
+    } else if (c === '<' && seg[i + 1] !== '<') {
+      any = true; const e = seg.indexOf('>', i); if (e < 0) return null;
+      const h = seg.slice(i + 1, e).replace(/[^0-9a-fA-F]/g, ''); for (let k = 0; k < h.length; k += 2) out += String.fromCharCode(parseInt((h.slice(k, k + 2) + '0').slice(0, 2), 16));
+      i = e;
+    }
+  }
+  return any ? out : null;
+}
 function scanContent(str, imageNames, formNames) {
   // Tokenizes a page content stream; returns image draws and text-show operators with their positions.
   // (formNames: drawn forms are listed too, with their placement — the text inside them is read for its fonts, 2407)
@@ -6124,7 +6216,7 @@ function scanContent(str, imageNames, formNames) {
         let rep = '';
         if (op === "'") { td(0, -TL); rep = 'T*'; }
         if (op === '"') { rep = `${fmtNum(num(3))} Tw ${fmtNum(num(2))} Tc T*`; Tc = num(2); td(0, -TL); }
-        { const M = mMul(Tm, ctm), sx = Math.hypot(M[0], M[1]); texts.push({ start: opStart, end: i, rep, fill, font: tfont, tr: Tr, tc: Tc * sx, pt: mApply(M, 0, rise), raw: i - opStart < 600 ? str.slice(opStart, i) : '', hs: Tz / 100, size: Tfs * Math.hypot(M[2], M[3]), dir: [M[0] / (sx || 1), M[1] / (sx || 1)], ...(mcs.includes('KHZOcr') ? { ocr: true } : {}), ...((b => b ? { box: b } : {})(mcs.find(t => /^KHZBox_/.test(t)))) }); }
+        { const M = mMul(Tm, ctm), sx = Math.hypot(M[0], M[1]); texts.push({ start: opStart, end: i, rep, fill, font: tfont, tr: Tr, tc: Tc * sx, pt: mApply(M, 0, rise), shown: khzShownText(str.slice(opStart, i)), raw: i - opStart < 600 ? str.slice(opStart, i) : '', hs: Tz / 100, size: Tfs * Math.hypot(M[2], M[3]), dir: [M[0] / (sx || 1), M[1] / (sx || 1)], ...(mcs.includes('KHZOcr') ? { ocr: true } : {}), ...((b => b ? { box: b } : {})(mcs.find(t => /^KHZBox_/.test(t)))) }); }
         break;
       }
       case 'Do': {
@@ -6402,6 +6494,21 @@ async function getTextBlocks(n) {
   // and the reference beside it are one line whatever their colour or weight, and the lines of a column are one box
   const ocrGroup = getPref('ceOcrGroup', true) !== false;
   const opsAll = state.pageTextOps && state.pageTextOps[n], isOcrOp = k => k >= 0 && opsAll && opsAll[k] && opsAll[k].ocr;
+  // (2026.12) the page's upright rules — a box's side, a table's column line — in the same view as the text: text either
+  // side of one is two boxes, however close (Acrobat: "3-#2 AWG CU, 3-#14" in the next box over, 0.75 of a letter away,
+  // was run onto the line of the box beside it, and that box came out twice as wide). Read only when two pieces of a line
+  // stand a little apart (more than a narrow space)
+  let rulesV = null;
+  const ruleBetween = (L, it) => {
+    if (rulesV === null) { rulesV = [];
+      try { (state.pagePaths && state.pagePaths[n] || []).forEach(p => {
+        const segs = []; (p.sub || []).forEach(sp => { for (let i = 1; i < sp.length; i++) segs.push([sp[i - 1], sp[i]]); if (sp.length > 2) segs.push([sp[sp.length - 1], sp[0]]); });
+        if (p.fill && !p.stroke && p.box && p.box.x1 - p.box.x0 < 2) segs.push([[(p.box.x0 + p.box.x1) / 2, p.box.y0], [(p.box.x0 + p.box.x1) / 2, p.box.y1]]);
+        segs.forEach(([a, b]) => { const A = vp1.convertToViewportPoint(a[0], a[1]), B = vp1.convertToViewportPoint(b[0], b[1]); if (Math.abs(A[0] - B[0]) < 0.6 && Math.abs(A[1] - B[1]) > 3) rulesV.push({ x: (A[0] + B[0]) / 2, y0: Math.min(A[1], B[1]), y1: Math.max(A[1], B[1]) }); });
+      }); } catch (e) { rulesV = []; } }
+    const ym = it.base - 0.35 * it.fh, x0 = L.right, x1 = it.x;
+    return rulesV.some(r => r.x > x0 + 0.2 && r.x < x1 - 0.2 && r.y0 <= ym && r.y1 >= ym);
+  };
   const lines = [];
   for (const it of items) {
     let best = null;
@@ -6438,7 +6545,7 @@ async function getTextBlocks(n) {
       // (only text recognized one word per text run, as older versions wrote it: a run per line is already one piece,
       // and two lines side by side are two columns)
       const ocrW = ops && it.op >= 0 && prev.op >= 0 && ops[it.op] && ops[prev.op] && ops[it.op].tr === 3 && ops[prev.op].tr === 3 && !/\S\s+\S/.test(it.str) && !/\S\s+\S/.test(prev.str);
-      if ((L.sig === it.sig || ocrJoin) && Math.abs(L.base - it.base) < tol && gap > -0.6 * it.fh && (gap < (ocrW ? 1.6 : 1.0) * it.fh || (sameOp && gap < 80 * it.fh))) { if (!best || Math.abs(gap) < Math.abs(it.x - best.right)) best = L; }
+      if ((L.sig === it.sig || ocrJoin) && Math.abs(L.base - it.base) < tol && gap > -0.6 * it.fh && (gap < (ocrW ? 1.6 : 1.0) * it.fh || (sameOp && gap < 80 * it.fh)) && !(gap > 0.3 * it.fh && !sameOp && ruleBetween(L, it))) { if (!best || Math.abs(gap) < Math.abs(it.x - best.right)) best = L; }
     }
     if (best) {
       const gap = it.x - best.right;
@@ -6449,6 +6556,7 @@ async function getTextBlocks(n) {
         if (Math.abs(csA) >= 0.3 * spW) csA = 0;
         best.text = best.text.replace(/ +$/, '') + ' '.repeat(Math.max(1, Math.round(gap / (spW + csA))));
       } else if (gap > (it.fh < 0.85 * best.fh && Math.abs(best.base - it.base) > 0.05 * best.fh ? 0.3 : 0.15) * it.fh && !best.text.endsWith(' ') && !it.str.startsWith(' ')) best.text += ' ';   // (a raised figure sits close to its word: "kW¹·⁰²", no space)
+      if (!sameOp && gap > 0.45 * it.fh) (best.cuts = best.cuts || []).push({ k: best.items.length, at: best.text.length, x: it.x });   // (2026.12: where a piece joined it a little apart — a column next to it, maybe: below)
       best.text += it.str; best.right = Math.max(best.right, it.x + it.w);
         best.sz = best.sz || { [best.items[0].fh.toFixed(2)]: [...best.items[0].str].length }; best.sz[it.fh.toFixed(2)] = (best.sz[it.fh.toFixed(2)] || 0) + [...it.str].length;
         { const mx = Math.max(best.fh, it.fh), dom = +Object.entries(best.sz).sort((p, q) => q[1] - p[1])[0][0];
@@ -6456,6 +6564,18 @@ async function getTextBlocks(n) {
       best.items.push(it);
     } else lines.push({ x: it.x, right: it.x + it.w, base: it.base, fh: it.fh, text: it.str, items: [it], sig: it.sig });
   }
+  // (2026.12) a column beside: a piece run onto a line a little apart (more than a narrow space) that starts where the
+  // lines just above or below it start — the next box over, or the next column of a table — is a line of its own, like
+  // Acrobat ("3-#2 AWG CU, 3-#14", the 4th line of the G box, run onto the F box's line 0.75 of a letter away: the F box
+  // came out twice as wide, over the G box). The neighbours: lines of their own starting there, or pieces cut the same way
+  { const starts = L => [L.x, ...(L.cuts || []).map(c => c.x)];
+    // (two such lines at least — a column, not a word that happens to start over one: "60A CIRCUITS" in a table heading)
+    const near = (L, x) => lines.filter(M => M !== L && Math.abs(M.base - L.base) > 0.5 * L.fh && Math.abs(M.base - L.base) < 2.6 * L.fh && starts(M).some(v => Math.abs(v - x) <= 0.6)).length >= 2;
+    for (let li = 0; li < lines.length; li++) { const L = lines[li]; if (!L.cuts) continue;
+      for (let ci = L.cuts.length - 1; ci >= 0; ci--) { const c = L.cuts[ci]; if (c.x - L.x < 2 * L.fh || !near(L, c.x)) continue;
+        const its = L.items.splice(c.k), txt = L.text.slice(c.at).replace(/^\s+/, ''); L.text = L.text.slice(0, c.at); L.cuts.splice(ci);
+        L.right = Math.max(...L.items.map(q => q.x + q.w));
+        lines.push({ x: its[0].x, right: Math.max(...its.map(q => q.x + q.w)), base: its[0].base, fh: its[0].fh, text: txt, items: its, sig: its[0].sig }); } } }
   lines.forEach(L => L.text = L.text.replace(/\s+$/, ''));
   lines.sort((a, b) => a.base - b.base || a.x - b.x);
   const blocks = [];
@@ -7333,11 +7453,25 @@ async function khzSyncIdle() {
 //  still goes the old way (the file rebuilt) — as does the web version without the native engine.
 // ================================================================
 let khzNeBusy = null;
+// (2026.12) text boxes the engine couldn't take out of its copy of the page (app188 fallback 'bad'), this document
+function khzNeTxtOff() { const s = state._khzNeTxtOff; return s && s.gen === state.docGen ? s : new Set(); }
+// what the page on screen shows taken out: those boxes aren't (pendingMasks covers them)
+function khzNeShown(want) { const off = khzNeTxtOff(); return off.size ? { ...want, texts: new Set([...want.texts].filter(id => !off.has(id))) } : want; }
 function khzNePlan(want) {
   if (!khzOc.on || khzOc.failed || state._khzNeOff === state.docGen || !state.origDoc || !khzOc.eng || !khzOc.eng.n || khzOc.eng.n.failed) return null;
-  if (want.texts.size || (want.cuts && want.cuts.size) || (want.scans && want.scans.size)) return null;
+  if ((want.cuts && want.cuts.size) || (want.scans && want.scans.size)) return null;
   const pages = {}, add = (n, e) => (pages[n] = pages[n] || []).push(e);
   const r3 = v => Math.round(v * 1000) / 1000, R = M => M.map(r3);
+  // (2026.12) page text KHZ draws itself — moved or edited — is hidden in the engine's copy of the page too, by its pieces on
+  // its own lines (ocCore pickTexts), so the page is drawn again at once instead of the file being rebuilt (Brandon: a
+  // white spot for 1–2 s where moved text had been). Text the file draws in a way that can't be taken out by its commands
+  // (no ops, or found still there after they were: leak), or shared with other text, goes the old way
+  for (const id of want.texts) {
+    const t = (state.textBlockIndex || []).find(x => x.id === id), a = khzAnnId(id);
+    if (!t || !t.ops || !t.ops.length || !t.lineBoxes || !t.lineBoxes.length || (a && (a.leak || a.cutFont || a.cutLeak))) return null;
+    if (khzNeTxtOff().has(id)) continue;   // (the engine couldn't find it: covered on screen, pendingMasks)
+    add(t.page, { k: 'txt', id, boxes: t.lineBoxes.map(b => R([b.x0, b.y0, b.x1, b.y1])), off: 1 });
+  }
   const imOf = key => ((state.pageImages || {})[+key.split(':')[0]] || []).find(o => o.key === key);
   const imBox = im => { const c = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => mApply(im.ctm, x, y)), xs = c.map(q => q[0]), ys = c.map(q => q[1]); return R([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]); };
   for (const key of want.images) { const im = imOf(key); if (!im || !im.ctm) return null; add(+key.split(':')[0], { k: 'img', i: +key.split(':')[1], box: imBox(im), off: 1 }); }
@@ -7369,7 +7503,7 @@ async function khzNeSync() {
   const want = wantedHidden(), plan = khzNePlan(want);
   if (!plan) { if (state.khzNE) { state._khzNeDrop = Object.keys(state.khzNE.pages).map(Number); state.khzNE = null; state.contentKey = null; } return false; }
   const key = JSON.stringify(plan);
-  if (state.khzNE && state.khzNE.key === key && state.khzNE.doc === state.origDoc && state.pdfDoc === state.origDoc) { state.displayApplied = want; return true; }
+  if (state.khzNE && state.khzNE.key === key && state.khzNE.doc === state.origDoc && state.pdfDoc === state.origDoc) { state.displayApplied = khzNeShown(want); return true; }
   khzNeBusy = (async () => {
     const gen = state.docGen, prev = (state.khzNE && state.khzNE.pages) || {};
     const ver = {}; Object.keys(plan).forEach(n => { let h = 5381; const t = JSON.stringify(plan[n]); for (let i = 0; i < t.length; i++) h = ((h * 33) ^ t.charCodeAt(i)) >>> 0; ver[n] = h.toString(36); });   // (in each page's drawing key: renderKey)
@@ -7390,7 +7524,7 @@ async function khzNeSync() {
     changed.forEach(n => { const ps = state.pages[n]; if (!ps) return; ps.renderedKey = null; ps.renderingKey = null; if (ps.visible) renders.push(renderCanvas(ps, renderKey(ps))); if (typeof khzPvForget === 'function') khzPvForget(n); });
     await Promise.all(renders);
     if (gen !== state.docGen) return;
-    state.displayApplied = want;
+    state.displayApplied = khzNeShown(want);
     changed.forEach(n => renderPageAnnots(n));
     renderAllAnnots();
   })().catch(e => console.warn('Edit PDF in memory', e)).finally(() => { khzNeBusy = null; });
@@ -7671,6 +7805,36 @@ async function addCalibriFonts(doc, ctx) {
   } catch (e) { console.warn('Carlito embed failed', e); ctx.fonts.calibri = ctx.fonts.sans; ctx.fonts.calibriB = ctx.fonts.sansB; }
 }
 
+// (2026.12) the cover over page text not yet taken out of the page picture: filled from the page picture round it, not
+// white — moved text on a coloured page (the riser diagram's beige wall, its pipes) left a white bar for 1–2 s. Each
+// pixel is the mix of the colours just past the box's left and right ends on its row and just above and below it in its
+// column, so a plain or shaded background carries straight through; lines crossing the box show softened for that moment.
+// → { href, x, y, w, h } in the page's view, or null (no page picture to take it from: then white, as before)
+function khzCoverPatch(ps, vb) {
+  try {
+    const c = ps.canvas; if (!c || !c.width || !ps.vp || !ps.vp.width) return null;
+    const k = c.width / ps.vp.width, m = 2;
+    const X0 = Math.floor(vb.x * k) - m, Y0 = Math.floor(vb.y * k) - m, W = Math.ceil(vb.w * k) + 2 * m, H = Math.ceil(vb.h * k) + 2 * m;
+    if (W < 3 || H < 3 || W * H > 4e6 || X0 < 0 || Y0 < 0 || X0 + W > c.width || Y0 + H > c.height) return null;
+    const t = document.createElement('canvas'); t.width = W; t.height = H;
+    const g = t.getContext('2d', { willReadFrequently: true }); g.drawImage(c, X0, Y0, W, H, 0, 0, W, H);
+    const im = g.getImageData(0, 0, W, H), d = im.data, at = (x, y) => (y * W + x) * 4;
+    // (the edge colours: the middle of the 2 px past each side, so a speck or a hairline there counts less)
+    const edge = (x, y, dx, dy) => { const o = []; for (let i = 0; i < m; i++) { const j = at(x + dx * i, y + dy * i); o.push([d[j], d[j + 1], d[j + 2]]); } return o.reduce((a, v) => a.map((s2, q) => s2 + v[q] / o.length), [0, 0, 0]); };
+    const L = [], R = [], T = [], B = [];
+    for (let y = m; y < H - m; y++) { L[y] = edge(m - 1, y, -1, 0); R[y] = edge(W - m, y, 1, 0); }
+    for (let x = m; x < W - m; x++) { T[x] = edge(x, m - 1, 0, -1); B[x] = edge(x, H - m, 0, 1); }
+    const iw = W - 2 * m, ih = H - 2 * m;
+    for (let y = m; y < H - m; y++) for (let x = m; x < W - m; x++) {
+      const u = (x - m + 0.5) / iw, v = (y - m + 0.5) / ih, j = at(x, y);
+      for (let q = 0; q < 3; q++) d[j + q] = Math.round(0.5 * ((1 - u) * L[y][q] + u * R[y][q]) + 0.5 * ((1 - v) * T[x][q] + v * B[x][q]));
+      d[j + 3] = 255;
+    }
+    g.putImageData(im, 0, 0);
+    const o = document.createElement('canvas'); o.width = iw; o.height = ih; o.getContext('2d').drawImage(t, m, m, iw, ih, 0, 0, iw, ih);
+    return { href: o.toDataURL('image/png'), x: (X0 + m) / k, y: (Y0 + m) / k, w: iw / k, h: ih / k };
+  } catch (e) { return null; }
+}
 // White-out shown only while the on-screen copy is being rebuilt (prevents a "ghost" at the old spot)
 function pendingMasks(n) {
   const ap = state.displayApplied || { images: new Set(), texts: new Set() };
@@ -7689,8 +7853,8 @@ function pendingMasks(n) {
     const a = khzAnnId(t.id);
     if (a && a.untouched) return;
     if (a && a.invisible) return;   // recognized text is invisible: nothing to hide (the scan itself is cleaned, see app158)
-    if (t.lineBoxes && t.lineBoxes.length) t.lineBoxes.forEach(b => out.push([[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]]));
-    else out.push(t.origPts);
+    if (t.lineBoxes && t.lineBoxes.length) t.lineBoxes.forEach(b => { const c = [[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]]; c.text = true; out.push(c); });
+    else { const c = t.origPts.slice(); c.text = true; out.push(c); }
   });
   return out;
 }
@@ -8104,7 +8268,7 @@ function richPrim(p, a, s) {
   const needH = (oy - p.y) + L.height * s + (p.pad || 0);
   const w = (wrap || inner.al) ? p.w : Math.max(p.w, L.width * s + (ox - p.x) + (p.pad || 0) + 2 * s);
   const h = a.type === 'text-block' ? Math.max(needH, a.untouched ? p.h : 0) : (a.type === 'textbox' && (a.userW || a.boxSized)) ? p.h : Math.max(p.h, needH);   // (a text box sized by hand keeps its size, app285)
-  return { ...p, k: 'rich', frags: L.frags, ox, oy, s, w, h, lines: undefined, lhRatio: spec.lhRatio, ...(spec.hs ? { hs: spec.hs } : {}) };
+  return { ...p, k: 'rich', frags: L.frags, ox, oy, s, w, h, needH, lines: undefined, lhRatio: spec.lhRatio, ...(spec.hs ? { hs: spec.hs } : {}) };
 }
 
 // is the point on the border of a text object (drag there = move, inside = edit text)?
@@ -8582,8 +8746,8 @@ async function editAnnotText(a, opt = {}) {
   // (a text box shown with the file's own appearance: the app draws it while you edit. Taking it out of the page means
   // redrawing the page, ~0.1 s; until the new page picture is up the typing box's letters stay see-through, so the
   // page's copy and the typing box's never show together — they did, a pixel apart: the text "doubled" for a moment)
-  let apWait = false;
-  if (a.native && a.untouched && a.pageAP) { touchNative(a); apWait = !!ps && ps.canvasHidden !== ((state.nativeHidden || {})[a.page] || ''); }
+  let apWait = false, wasAP = false;
+  if (a.native && a.untouched && a.pageAP) { wasAP = true; touchNative(a); apWait = !!ps && ps.canvasHidden !== ((state.nativeHidden || {})[a.page] || ''); }
   const bo = editBoxOptions(a, ps);
   if (!bo) return;
   if (activeEditor) activeEditor.finish(true);
@@ -8618,6 +8782,10 @@ async function editAnnotText(a, opt = {}) {
       linkedBefore.forEach(id => { const o = state.annotations.find(x => x.id === id); if (o) o.untouched = true; });
       syncContent();
     }
+    // (2026.12.602) a box shown with the file's own appearance and left as it was: the file's appearance comes back, like
+    // Acrobat (typed text clicked into and out of went back to its own look there; here it stayed KHZ's copy)
+    else if (wasAP && !a._noRevert && a.native) { a.untouched = true; syncNativeVisibility(); }
+    else if (wasAP) delete a._noRevert;
     renderPageAnnots(a.page); updatePropsBar();
     return;
   }
@@ -14689,9 +14857,30 @@ function khzOcrDict() {
   if (!khzOcrDictP) khzOcrDictP = (async () => { try { const t = window.khzDesktop && window.khzDesktop.ocrWords ? await window.khzDesktop.ocrWords() : ''; return new Set(t.split(/\r?\n/).filter(Boolean)); } catch (e) { return new Set(); } })();
   return khzOcrDictP;
 }
+// (2026.12) how a page writes amounts: 'us' (12,449.00), 'eu' (12.449,00), or null where it can't be told — counted from
+// the words read that can only be one of the two (a thousands group and a decimal part, or two figures after the mark)
+function khzOcrNumConv(texts) {
+  const US = /^[-−$(]*\d{1,3}(,\d{3})+\.\d+[)%]?$|^[-−$(]*\d+\.\d{2}[)%]?$/, EU = /^[-−(]*\d{1,3}(\.\d{3})+,\d+[)%€]?$|^[-−(]*\d+,\d{2}[)%€]?$/;
+  let us = 0, eu = 0; texts.forEach(t => { const c = t.replace(/[.,;:]$/, m => /\d[.,]\d{2}[.,]$/.test(t) ? '' : m); if (US.test(c)) us++; else if (EU.test(c)) eu++; });
+  return us >= 3 && us >= 4 * eu ? 'us' : eu >= 3 && eu >= 4 * us ? 'eu' : null;
+}
+// (2026.12) an amount written as the page writes them: its groups of three and its decimal part ("12,449.00", "14.50",
+// "1,385", "2026"); a space inside, or a group of two, isn't
+function khzOcrNumOk(t, conv) {
+  const c = t.replace(/[;:]$/, '').replace(/[.,]$/, m => /\d[.,]\d+[.,]$/.test(t) || /^\D*\d+[.,]$/.test(t) ? '' : m);
+  if (/\s/.test(c)) return false;
+  const [g, d] = conv === 'eu' ? ['.', ','] : [',', '.'], esc = x => '\\' + x;
+  return new RegExp('^[-−$(]*(\\d{1,3}(' + esc(g) + '\\d{3})+|\\d+)(' + esc(d) + '\\d+)?[)%€]?$').test(c);
+}
 // which reading of a word to keep when the two engines differ
-function khzOcrVote(A, ap, amin, T, tc, dict) {
+function khzOcrVote(A, ap, amin, T, tc, dict, numConv) {
   const sk0 = w => w.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+  // (2026.12) an amount read two ways — "14.50" and "14,50" — on a page that writes its amounts one way: the one written so
+  if (numConv && A !== T && /\d/.test(A) && sk0(A) === sk0(T) && /^[-−$(]?[\d.,\s]+[)%]?[.,;:]?$/.test(A) && /^[-−$(]?[\d.,\s]+[)%]?[.,;:]?$/.test(T)) {
+    const okA = khzOcrNumOk(A, numConv), okT = khzOcrNumOk(T, numConv);
+    if (okA && !okT && ap >= 60) return [A, Math.max(ap, tc)];
+    if (okT && !okA && tc >= 60) return [T, Math.max(ap, tc)];
+  }
   // (2026.11.701) a trade mark sign one read as the sign and the other as letters after the word — "PowerPact™" and
   // "PowerPact'm", "…TM": the sign (the letters a reader makes of a small raised ™ aren't letters of the word)
   if (/[\u2122\u2120]$/.test(T) && A === T + T.slice(-1)) return [T, Math.max(tc, ap)];   // ("PowerPact™™": the sign once)
@@ -14705,6 +14894,9 @@ function khzOcrVote(A, ap, amin, T, tc, dict) {
   if (A.toLowerCase() === T.toLowerCase() && /^k(W|VA|Wh|V|VAR|var|Hz|g|m|BTU)\b/.test(A) && /^K/.test(T)) return [A, Math.max(ap, tc)];
   // (and a unit's capital — kW, kVA, MW, Hz — that Tesseract read small, "kw": the AI's, written as units are)
   if (A !== T && A.toLowerCase() === T.toLowerCase() && /(^|[^A-Za-z])(kW|kWh|kVA|kVAR|MW|MVA|Hz|kHz|VA|BTU|AWG)([^A-Za-z]|$)/.test(A) && ap >= 90) return [A, Math.max(ap, tc)];
+  // (2026.12: but capitals Tesseract added — "Labor", "Line," mid-line on a fax — where the AI reader, sure, read small
+  //  letters: the AI's. Its own quirk is the other way, a capital at a line's start)
+  { const caps = w => (w.match(/[A-Z]/g) || []).length; if (A.toLowerCase() === T.toLowerCase() && caps(T) > caps(A) && ap >= 95 && tc < 90) return [A, ap]; }
   if (A.toLowerCase() === T.toLowerCase()) return tc >= 50 ? [T, Math.max(tc, ap)] : [A, ap];
   // the same letters and digits, different marks between them: Tesseract's — the AI reader drops small marks, like the
   // foot mark of a dimension (264'-8" read as 264-8")
@@ -14726,7 +14918,9 @@ function khzOcrVote(A, ap, amin, T, tc, dict) {
   if (sk(A) && sk(A) === sk(T) && /[\u00b2\u00b3\u00b9\u2070-\u207f]/.test(A) && /[\u00ae*'"`^?%\u00b0]{1,3}/.test(T) && !/[\u00b2\u00b3\u00b9\u2070-\u207f]/.test(T) && ap >= 85) return [A, ap];
   // (2026.11.701: Tesseract's extra marks only where it was anything like sure of its word — "1:2:3-" at 31 against the AI's
   //  "1.2.3" for "1·2·3" made the dots colons and added a dash)
-  if (sk(A) && sk(A) === sk(T)) { const nm = w => w.replace(/[A-Za-z0-9]/g, '').length; return nm(A) > nm(T) ? [A, ap] : nm(T) > nm(A) && tc >= 50 ? [T, Math.max(tc, ap)] : tc >= 55 ? [T, Math.max(tc, ap)] : [A, ap]; }
+  // (2026.12: as many marks in each, one in place of another — "field." and "field,", the AI sure, Tesseract not: the AI's.
+  //  Tesseract's is taken only where it is the surer of the two)
+  if (sk(A) && sk(A) === sk(T)) { const nm = w => w.replace(/[A-Za-z0-9]/g, '').length; return nm(A) > nm(T) ? [A, ap] : nm(T) > nm(A) && tc >= 50 ? [T, Math.max(tc, ap)] : nm(A) === nm(T) && ap >= 97 && tc < 85 ? [A, ap] : tc >= 55 ? [T, Math.max(tc, ap)] : [A, ap]; }
   // the same but for one letter written twice in one and once in the other ("billing" / "biling"): the one with both —
   // the AI reader runs a letter repeated in the print into one ("ll" in small print), and neither engine reads a single
   // letter as two
@@ -14774,8 +14968,32 @@ function khzOcrVote(A, ap, amin, T, tc, dict) {
 }
 async function khzOcrFuse(tWords, ai, gray, W, H, dict) {
   try { if (typeof khzOcrFacesReady === 'function') await khzOcrFacesReady(); } catch (e) {}   // (the typeface's letters measured for word spaces, khzOcrFontSpace)
-  const lines = ai.lines.filter(l => l.words && l.words.length);
+  // (2026.12) a line read upright (dir 0) whose box the finder turned a quarter — a short word in a box about as tall as it
+  // is wide, its long side taken as the way it runs: the Qty column's lone "1"s and "2" of an invoice came with angle 90,
+  // and were neither across nor sideways, and were lost. Read upright, it runs across: turned back to lie as it reads
+  // (2026.12) a fraction's raised figure read twice — "1¹½HP" for "1½ HP": the AI reader gave the ½'s own small 1 again as a
+  // ¹ before it. A raised figure just before a fraction whose top figure it is, is that fraction's
+  const NUMER = { '\u00b9': /[\u00bd\u00bc\u2153\u215b\u2155\u2159\u215f]/, '\u00b2': /[\u2154\u2156]/, '\u00b3': /[\u00be\u215c\u2157]/ };
+  const dupNum = w => { const t = String(w.text || ''); if (!/[\u00b9\u00b2\u00b3][\u00bc-\u00be\u2150-\u215f]/.test(t)) return w; const ch = [...t], keep = ch.map((c, i) => !(NUMER[c] && NUMER[c].test(ch[i + 1] || '')));
+    if (keep.every(Boolean)) return w; const cs = w.cs && w.cs.length === ch.length ? w.cs.filter((c, i) => keep[i]) : w.cs; return { ...w, text: ch.filter((c, i) => keep[i]).join(''), cs }; };
+  ai = { ...ai, lines: ai.lines.map(l => l.words ? { ...l, words: l.words.map(dupNum) } : l) };
+  const lines = ai.lines.filter(l => l.words && l.words.length).map(l => {
+    if (l.dir !== 0 || Math.abs(l.angle) < 25 || !l.quad || l.quad.length !== 4) return l;
+    const xs = l.quad.map(p => p[0]), ys = l.quad.map(p => p[1]), side1 = Math.hypot(l.quad[1][0] - l.quad[0][0], l.quad[1][1] - l.quad[0][1]), side2 = Math.hypot(l.quad[2][0] - l.quad[1][0], l.quad[2][1] - l.quad[1][1]);
+    if (Math.max(side1, side2) > 1.5 * Math.min(side1, side2) || l.words.reduce((n, w) => n + [...String(w.text || '')].length, 0) > 3) return l;
+    const ang = l.angle - 90 * Math.round(l.angle / 90), a = ang * Math.PI / 180, d = [Math.cos(a), Math.sin(a)], dn = [-Math.sin(a), Math.cos(a)];
+    const pd = p => p[0] * d[0] + p[1] * d[1], pn = p => p[0] * dn[0] + p[1] * dn[1], p0 = l.quad.slice().sort((u, v) => pd(u) + pn(u) - pd(v) - pn(v))[0];
+    const bbox = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+    const q = [p0, [p0[0] + d[0] * (Math.max(...l.quad.map(pd)) - pd(p0)), p0[1] + d[1] * (Math.max(...l.quad.map(pd)) - pd(p0))]];
+    const L = Math.max(...l.quad.map(pd)) - Math.min(...l.quad.map(pd)), hh = Math.max(...l.quad.map(pn)) - Math.min(...l.quad.map(pn));
+    const quad = [q[0], q[1], [q[1][0] + dn[0] * hh, q[1][1] + dn[1] * hh], [q[0][0] + dn[0] * hh, q[0][1] + dn[1] * hh]];
+    return { ...l, angle: ang, d, dn, p0, L, height: hh, quad, bbox, words: l.words.length === 1 ? [{ ...l.words[0], bbox, quad }] : l.words };
+  });
   const across = lines.filter(l => l.dir === 0 && Math.abs(l.angle) < 25), side = lines.filter(l => l.dir !== 0);
+  // (2026.12) how the page writes its numbers — 12,449.00 or 12.449,00 — from the amounts both readers saw: told so, a
+  // reading of one written the other way on a rough copy ("14,50", "12, 449,00" on a fax of an invoice in dollars) is the
+  // misread one
+  const numConv = khzOcrNumConv([...lines.flatMap(l => l.words.map(w => String(w.text || ''))), ...tWords.map(w => String(w.text || ''))]);
   const inQuad = (q, x, y) => { let pos = 0, neg = 0; for (let i = 0; i < 4; i++) { const a = q[i], b = q[(i + 1) % 4], c = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]); if (c > 0) pos++; else if (c < 0) neg++; } return !(pos && neg); };
   const cen = b => [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2];
   const lineOf = new Map();
@@ -15004,14 +15222,21 @@ async function khzOcrFuse(tWords, ai, gray, W, H, dict) {
     // (2026.11.702) one word the AI reading read surely — a word of the list, "FOOTAGE", "MUNICIPALITY" — where Tesseract,
     // unsure, read its print as two or more pieces ("rUUT ROC", "MUNICIPRLII Y" on a dark band): one word, as the AI read
     // it. (Its letters were shared out among Tesseract's pieces and came out "FOOT AGE", "MUN1CIPALIT Y")
-    if (dict && dict.size) for (let i = 0; i < tw.length - 1; i++) {
+    for (let i = 0; i < tw.length - 1; i++) {
       const wi = tw[i].cs.length ? tw[i].cs[0].wi : null; if (wi == null || !tw[i].cs.every(c => c.wi === wi)) continue;
       let j = i; while (j + 1 < tw.length && tw[j + 1].cs.length && tw[j + 1].cs.every(c => c.wi === wi)) j++;
       if (j === i) continue;
       const own = chars.filter(c => c.wi === wi), mine = tw.slice(i, j + 1);
       if (mine.reduce((n, t) => n + t.cs.length, 0) !== own.length) continue;
       const A = own.slice().sort((p, q) => p.a - q.a).map(c => c.c).join(''), core = A.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '');
-      if (core.length < 4 || !/^[A-Za-z]+$/.test(core) || !dict.has(core.toLowerCase()) || own.reduce((a, c) => a + c.p, 0) / own.length < 95 || mine.some(t => (t.w.confidence ?? 90) >= 80 && [...t.T].length >= 2)) continue;   // (a lone letter Tesseract was sure of — the word's last, set apart — is a piece too)
+      // (2026.12: or an amount, written as the page writes them, that Tesseract cut at its comma — "-5," and "000.00" at 0,
+      //  "12," and "449,060" on a fax: no amount has a space after its comma, the AI's one word)
+      const avg = own.reduce((a, c) => a + c.p, 0) / own.length, decFix = x => numConv === 'eu' ? x.replace(/\.(\d{2})([)%]?)$/, ',$1$2') : x.replace(/,(\d{2})([)%]?)$/, '.$1$2');
+      const amount = numConv && /^[-−$(]*\d[\d.,]*\d[)%]?$/.test(A) && (khzOcrNumOk(A, numConv) || khzOcrNumOk(decFix(A), numConv)) && mine.every(t => /^[-−$(~]*[\d.,]+[)%]?$/.test(t.T)) && mine.slice(0, -1).every(t => /[.,]$/.test(t.T)) && own.reduce((a, c) => a + c.p, 0) / own.length >= 95;
+      // (and a code of capitals and figures joined by hyphens — "ATS-200", "PAD-48" — the AI read surely where Tesseract,
+      //  all but guessing, made two pieces of it: "ATS~-" "200" at 5, "PAD" "-48" at 27)
+      const code = /^[A-Z0-9]+(-[A-Z0-9]+)+$/.test(A) && /[A-Z]/.test(A) && avg >= 95 && mine.every(t => (t.w.confidence ?? 90) < 50);
+      if (!amount && !code && (!dict || !dict.size || core.length < 4 || !/^[A-Za-z]+$/.test(core) || !dict.has(core.toLowerCase()) || own.reduce((a, c) => a + c.p, 0) / own.length < 95 || mine.some(t => (t.w.confidence ?? 90) >= 80 && [...t.T].length >= 2))) continue;   // (a lone letter Tesseract was sure of — the word's last, set apart — is a piece too)
       const b = mine.map(t => t.w.bbox), bb = { x0: Math.min(...b.map(q => q.x0)), x1: Math.max(...b.map(q => q.x1)), y0: Math.min(...b.map(q => q.y0)), y1: Math.max(...b.map(q => q.y1)) };
       const one = { w: { ...mine[0].w, text: A, confidence: Math.max(...mine.map(t => t.w.confidence ?? 0)), bbox: bb }, T: A, a0: mine[0].a0, a1: mine[mine.length - 1].a1, cs: mine.flatMap(t => t.cs) };
       tw.splice(i, j - i + 1, one);
@@ -15088,7 +15313,7 @@ async function khzOcrFuse(tWords, ai, gray, W, H, dict) {
         if (A === T) { const tb = t.w.bbox, lb = !L.dir && Math.abs(L.angle || 0) < 1.5 ? boxOf(t.a0, t.a1) : null;
           push(T, Math.max(tc, ap), lb && tb.y1 - tb.y0 > 1.6 * (lb.y1 - lb.y0) && lb.y0 >= tb.y0 - 2 && lb.y1 <= tb.y1 + 2 ? { ...tb, y0: lb.y0, y1: lb.y1 } : tb, 'both', cs0, wide); }
         else { // (where the system's OCR read the word as one of the two — a tie broken: app230)
-          const sp = t.w.sysPick, v = sp && sp.toLowerCase() === T.toLowerCase() ? [T, Math.max(tc, 90)] : sp && sp.toLowerCase() === A.toLowerCase() ? [A, Math.max(ap, 90)] : khzOcrVote(A, ap, amin, T, tc, dict);
+          const sp = t.w.sysPick, v = sp && sp.toLowerCase() === T.toLowerCase() ? [T, Math.max(tc, 90)] : sp && sp.toLowerCase() === A.toLowerCase() ? [A, Math.max(ap, 90)] : khzOcrVote(A, ap, amin, T, tc, dict, numConv);
           // (where the AI reading, sure of its word, saw it over a much wider stretch than Tesseract's box — Tesseract read
           // a scrap of "band:" on a yellow band — the word's box is where the AI saw it: written in the scrap's box it was
           // squeezed and its print left beside it)
@@ -15221,6 +15446,11 @@ async function khzOcrFuse(tWords, ai, gray, W, H, dict) {
         g.forEach(w => { w.line = L2; L2.words.push(w); }); });
     }); }
   const sideWords = side.map(L => ({ dir: L.dir, quad: L.quad, height: L.height, words: L.words.flatMap(w => cutSide(L, w)).map(w => ({ text: fixDim(w.text), confidence: w.confidence, bbox: khzOcrTight(gray, W, H, w.bbox, true) || w.bbox, page: true })) }));
+  // (2026.12) an amount whose decimal mark came out as the page's grouping mark — "12,449,00", "14,50" on a page in dollars,
+  // both readers' marks blurred on a fax: two figures after the last mark, past whole groups of three, are its decimals
+  if (numConv) out.forEach(w => { const t = String(w.text || ''), g = numConv === 'eu' ? '.' : ',', d = numConv === 'eu' ? ',' : '.';
+    const m = new RegExp('^([-−$(]*\\d{1,3}(?:\\' + g + '\\d{3})*)\\' + g + '(\\d{2})([)%]?)$').exec(t);
+    if (m && !t.includes(d)) w.text = m[1] + d + m[2] + m[3]; });
   return { words: out, side: sideWords };
 }
 // letters read as 0, O, o, q or 9 that have a stroke through their middle: neither reading engine knows φ (single- and
@@ -20266,7 +20496,7 @@ function khzToolLearn(k) {
 //  HELP MENU like Acrobat: tool help (F1), help & tutorials, About, plug-ins (components),
 //  account (local identity), system report, repair, updates, what's new
 // ================================================================
-const APP_BUILD = (window.khzDesktop && window.khzDesktop.version) || '2026.11.2402';
+const APP_BUILD = (window.khzDesktop && window.khzDesktop.version) || '2026.12.602';
 const APP_WHERE = window.khzDesktop && window.khzDesktop.isDesktop ? (window.khzDesktop.platform === 'darwin' ? 'Mac app' : 'Windows app') : 'runs in your web browser';
 const TOOL_NAMES = { edit: 'Edit PDF', comment: 'Comment', 'fill-sign': 'Fill & Sign', measure: 'Measure', protect: 'Protect', organize: 'Organize Pages', export: 'Export PDF', prepare: 'Prepare Form' };
 function currentToolName() { return (state.pdfDoc && TOOL_NAMES[state.activeToolGroup]) || (state.pdfDoc ? 'Viewing PDFs' : 'Home'); }
@@ -20594,6 +20824,8 @@ async function checkForUpdates() {
 // ---------- See What's New ----------
 // what each recent version changed (newest first); the update notification's "What's new" opens at its version
 const WN_BUILDS = [
+  ['2026.12.602', ['Edit PDF: moving or editing page text no longer leaves a white spot where it was for 1\u20132 seconds. In the desktop app the page engine takes the text out of its own copy of the page and draws the page again at once, like Acrobat \u2014 the file isn\u2019t rebuilt for each change (as for pictures and drawings since 2402).', 'Where the file still has to be rebuilt (the web version, or text the engine can\u2019t take out on its own), the old spot is filled from the page round it for that moment instead of white \u2014 no white bar on a coloured page or a drawing.', 'Edit PDF in memory finds text whose last line is in two pieces on the page (\u201cS = service conductors   F = feeder conductors\u201d); and a text box it still can\u2019t take out is covered on screen on its own \u2014 before, one such box turned it off for the whole document, and every picture moved after it left a white shape for 1\u20132 s.', 'A picture moved while the page is still being redrawn leaves its shape filled from the page round it, not white.', 'Edit PDF: a line of the next box over no longer joins the text box beside it. On a riser drawing the F note took the 4th line of the G note (0.75 of a letter away) and its box came out twice as wide; now, like Acrobat, a piece that starts where a column of lines beside it starts is a line of that column.', 'Clicking an arrow picks the arrow you clicked, like Acrobat: an arrow counts only near its line or on its head. Before, its filled head made the whole box round it clickable, so a long slanting arrow took clicks meant for the arrows under it.', 'Text box comments made in Acrobat with centred text wrap like Acrobat when you make them narrower: \u201cNEC 110.26 / Working space\u201d stays two lines down to about 55 pt wide, and words are no longer broken in the middle (\u201c110.\u201d / \u201c26\u201d). The centring offset from the file was being taken as a margin on both sides.', 'A text box comment sized by its handles stops at the height its text needs, like Acrobat: it can no longer be pulled shorter than its text, with the last line running over its border.', 'Dialogs work with Tab like Acrobat: in \u201cDo you want to save changes\u2026\u201d (and every other dialog) Tab and Shift+Tab move between Yes, No and Cancel and stay in the dialog, the focused button is drawn as the one Enter will press, and Enter presses it.', 'A text box from Acrobat on a scaled page (\u201cNEC 110.26 / Working space\u201d in the pool set) no longer changes when you drag it: KHZ now uses the letter size Acrobat itself uses (10.35 pt, from the box\u2019s rich text) instead of the 8 pt its saved picture was drawn at, so the lines stay where they were.', 'Edit PDF keeps every colour in a line drawn in pieces from one starting point (a blue \u201cF1 -\u201d then dark \u201cExisting 2\u2033 PVC\u2026\u201d): KHZ finds each piece\u2019s letters and starts its colour there, like Acrobat. Before, the last colour took the whole box, so the blue and green labels turned dark once the text was moved or edited. Clicking into the text takes the colour of the letter before the cursor, as in Acrobat.', 'Text added in Acrobat and turned on its own (\u201cOutswing Gate\u201d on a survey, made on a page turned for the moment) stays turned when you click into it, like Acrobat: you type in it turned, and it\u2019s saved turned. KHZ took the box as upright and laid the text out sideways across it.', 'Acrobat\u2019s typed text with a colour of its own shows that colour as a shade only while you type in it, like Acrobat \u2014 it\u2019s no longer drawn or saved as a black box over the letters. A text box clicked into and out of without a change goes back to the file\u2019s own look.', 'A label out in the open on the same line as a note (\u201cG2\u201d in its bubble beside \u201cS - SERVICE:\u201d) is no longer pulled into the note: it stays put when the note is moved, and the note keeps its colours.', 'Edit PDF: selecting text across boxes highlights right to the last letter of each line, like Acrobat \u2014 on some lines (\u201cCONDUIT: SCH 40 RIGID PVC \u2022 UL\u2026\u201d, recognized text) the blue stopped a letter or two short.', 'Typing in a text: the selection is drawn round the selected letters, centred on them like Acrobat\u2019s \u2014 it filled each whole line spacing and sat low on the text.', 'A text box whose lines are set at uneven distances (a paragraph and a line of its own further down) keeps every line where it is printed while you type in it and after it\u2019s changed \u2014 its lines came out spread apart, each lower than printed. The selection is drawn again when you zoom.']],
+  ['2026.12.601', ['Recognize Text on rough copies (faxes, photocopies) \u2014 the new 5-page OCR test went from 96.3% to 99.3% of words right; the old 7-page test is unchanged.', 'A capital I in a typeface with serifs (Times) is no longer read as a 1: \u201cI certify\u201d, \u201cINV-50418\u201d (a 1 is told by its flag; an I has even bars top and foot).', '\u201cNo.\u201d stays \u201cNo.\u201d \u2014 it was made the \u2116 sign before a number.', 'Amounts are read the way the page writes them: on an invoice in dollars \u201c14,50\u201d, \u201c12, 449,00\u201d and \u201c-5, 000.00\u201d now come out 14.50, 12,449.00 and -5,000.00.', 'Short numbers alone in a table column (an invoice\u2019s Qty 1, 1, 2) are no longer lost: the AI reader had boxed them on their side.', 'Codes such as ATS-200 and PAD-48 stay one word; inch marks stay \u201d (not two \u2019 \u2019); an x between two sizes on a slightly tilted fax stays an x.', 'Capitals: \u201cComposite\u201d, \u201cto\u201d, \u201clabor\u201d and \u201cline\u201d keep how they were printed (they came out \u201ccomposite\u201d, \u201ctO\u201d, \u201cLabor\u201d, \u201cLine\u201d); \u201c(\u221229 \u00b0C\u201d keeps its minus sign; \u201c1\u00bd HP\u201d no longer gets an extra 1.']],
   ['2026.11.2402', ['Prepare Form no longer freezes on big documents. On a 516-page cookbook where it found 5,584 fields, the first change after Start (and Close) locked the app for over two minutes; it now takes a few seconds.', 'Finding the fields is about four times faster, and the window keeps being drawn while it runs.', 'Clicking, moving and deleting fields stays quick however many fields there are, and only the pages on screen are drawn again after a change.', 'Finding the fields shows Acrobat\u2019s Page Pass panel at the bottom right (\u201cPage Pass: page 120 of 516\u201d, then \u201cFinalize the document\u201d); its \u00d7 stops it and keeps the fields found so far.', 'Close Form Editing, and opening a big form, draw the fields of the pages on screen first and the rest as you scroll to them (the cookbook\u2019s Close: 11 s \u2192 4.5 s).', 'Going back into Prepare Form on a big form opens at once (the cookbook: 107 s \u2192 1.4 s); every part of the app finds a form\u2019s fields by name without going through all of them.', 'Field detection like Acrobat: the edges of boxes and panels, rules under a row of values and lines between table rows are no longer taken for fill-in lines; a stack of writing lines under a heading becomes \u201cMY NOTES 1\u201d, \u201cMY NOTES 2\u201d \u2026 with each field filling its row; a contents page\u2019s fields sit on their row.', 'Zooming a long document is smoother: each step lines up only the pages near the screen instead of all of them; with Overclock, the pages you\u2019re looking at are drawn first.', 'Developer report: a stall of 200 ms or more now says what code ran.', 'Pages with form fields are drawn by two Overclock WebAssembly engines at once instead of one, so a page zoomed in or scrolled to doesn\u2019t wait behind the others; the developer report says how long a drawing waited and how long it took.', 'Zooming a page with many form fields is smoother: the typing boxes are all measured first and changed after, once per frame.', 'Ctrl + wheel zooms like Acrobat: every notch counts, so turning the wheel fast goes from 100% to 6400% in a moment (notches that come in together are zoomed at once); it zooms out on down to 6.25% and 1%.', 'Mouse wheel scrolling like Acrobat: each notch moves the pages 48 px (Windows\u2019 lines to scroll \u00d7 16 px), at once, at any zoom \u2014 measured on Acrobat; it moved about five times as far before (Preferences \u203a Page Display \u203a Mouse Wheel keeps Normal and Faster).', 'Edit PDF: while a picture or drawing is dragged, the green line-up guides follow the see-through box to where it\u2019s going (they stayed where it started).', 'Edit PDF zoomed in: a picture being dragged no longer stays behind at its start (the sharp part drawn over a zoomed-in page still had it).', 'Edit PDF: a line with a word in another colour and a bracket after it \u2014 \u201c(2705 54th St W)\u201d \u2014 is one text box again: the closing bracket isn\u2019t a box of its own and no space is put after the opening one.', 'Edit PDF: an edited text box is saved marked as one piece, so it opens again as the same single box \u2014 colours, bold words and all \u2014 instead of one box per colour.', 'Edit PDF on a file you opened before: a text box with a word in another colour or in bold keeps it when you click in, type or drag — the Format panel shows its own colour (the whole box turned plain black). Search still uses Fast Find’s saved copy, so it stays quick.', 'Mac: KHZ PDF Tauri opened from outside Applications (Downloads, an unzipped copy, the kit folder) offers to move itself there — macOS lets it install its updates only from Applications. Move to Applications copies it in (or uses the one already there if it’s the same version or newer), asks about unsaved documents, and opens it from Applications; Not now and Don’t ask again. If macOS refuses, Show in Finder so you can drag it in.', 'Edit PDF: text in another colour or font that touches the rest of its line is the same line, like Acrobat — “Tank Isometrics” over “(14645 Tropical D)” with the address in red bold is one box again (it was two); a word split into two pieces (“o” + “nline”) and a label with its value (“SCALE: NTS UNLESS NOTED”) are one line.', 'Comments and text boxes made in Acrobat whose lines are separate paragraphs (the Site Plan’s tank notes) are single-spaced like Acrobat: a line break at the end of each paragraph no longer adds a blank line, so the text stays in its box when you click in and out.', 'Edit PDF on documents with many pictures (AOG Isometric Templates, 18 pages of 7–9 pictures): a picture can be moved at once — “Preparing image…” no longer stays up for about a minute. A page whose pictures were being got ready was let go of to save memory halfway through, and each picture was waited for 8 s.', 'Edit PDF: a picture has Acrobat’s 8 handles — the corners keep its proportions, the sides stretch it one way — and while you resize it a small yellow label by the pointer shows its size (“Width: 2.237 in / Height: 1.674 in”), like Acrobat.', 'Edit PDF: no pause when you let go of a picture you moved or sized on a big file — the page is rebuilt once you’ve stopped for a moment (1.2 s), and what you moved is shown in its place meanwhile.', 'Edit PDF in the desktop app works like Acrobat\u2019s: a picture or drawing you move, size, turn or delete is changed in the page engine\u2019s own copy of the page and only that page is drawn again \u2014 the file isn\u2019t rebuilt for each move (that held the app for about half a second on a big file, and the old spot stayed until then). Entering Edit PDF doesn\u2019t rebuild the file either. Edited page text still rebuilds the file, as before.', 'The recovery copy of unsaved changes (Preferences \u203a Documents \u203a Save Settings) is made when you\u2019ve stopped for a moment (3 s), not in the middle of your work: on a big file it held the app for about half a second every 20 seconds.', 'Edit PDF: text over a picture stays over it while you move or size the picture, like Acrobat \u2014 \u201cNew generator 339,000 BTU\u201d on the generator drawing no longer disappears under the moving picture. The page engine draws the page without the picture and, separately, only what\u2019s drawn over it, and the moving picture goes between the two.', 'Fixed a crash (out of memory) on documents with many stamps or pictures after working a while: each undo step kept its own copy of every picture \u2014 with 24 stamps, 100 undo steps came to 3.4 GB. Pictures are now kept once and the undo steps name them (2.3 MB for the same 100 steps); Undo and Redo work as before. The developer report shows the undo history\u2019s size.']],
   ['2026.11.2401', ['A secured document shows it like Acrobat: a padlock at the top of the left bar opens Security Settings (\u201cThis document has an open password or a modify password.\u201d, Permission Details).', 'Document Properties \u203a Security lists each restriction the file actually sets (e.g. Page Extraction: Not Allowed), \u201cCan be Opened by\u201d from how the file is encrypted, and whether its metadata is encrypted.', 'Edit PDF\u2019s Restrict editing is ticked for a document that came secured; unticking it asks \u201cAre you sure you want to remove security from this document?\u201d and then for the Permissions Password, as in Acrobat.', 'Mac: Recognize Text reads with Tesseract built for the Mac itself (Apple M chip and Intel) instead of the WebAssembly copy \u2014 about twice as fast at reading, with the same words. Windows has had this since October.']],
   ['2026.11.2301', ['Edit PDF no longer freezes on a scanned or \u201cprinted to PDF\u201d document: getting scanned pages ready in the background pauses while Edit PDF prepares the pages, and stops when you choose Later.', 'The background getting-ready uses fewer of the computer\u2019s cores, so the app keeps answering while it works.', 'Recognize Text on pages whose letters are drawn shapes (such as files made with Microsoft Print to PDF): the words are left out of the page picture instead of rubbed out of it, so far fewer bits of old letters are left behind, lines under and around the words stay, and the page is ready sooner.']],
@@ -33475,6 +33707,10 @@ async function mxMergeGuests(n) {
         if (k < L.length && !/\s/.test(L[k])) cnt++;
       }
       if (pos < 0) continue;
+      // (2026.12.602) only into a real gap: a word that doesn't carry the line on must sit where the line has a run of
+      // spaces left for it. A label out in the open past the line's end ("G2" in its bubble on a riser drawing, 13
+      // letters past "S - SERVICE:") is text of its own, like Acrobat — it was taken into the S note and moved with it
+      if (!carries && end === pos) continue;
       const pb = before[before.length - 1], pa = after[0];
       const spW = 0.22 * G.fontSize;
       const lead = pb && gx0 - (pb.x + pb.w) > spW ? ' ' : '', trail = pa && pa.x - gx1 > spW ? ' ' : '';
@@ -34079,6 +34315,40 @@ dpDate = function (s) {
   return `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()} ${(d.getHours() % 12) || 12}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')} ${d.getHours() < 12 ? 'AM' : 'PM'}`;
 };
 
+
+// ================================================================
+//  (2026.12) Dialogs and Tab, like Acrobat (Brandon: in Acrobat's "Do you want to save changes…" Tab moves which button
+//  would be pressed; in KHZ the Yes button stayed blue). Tab and Shift+Tab move through the dialog's own buttons and
+//  boxes and stay in it (they went on to the page behind), and the button that Enter would press — the one with the
+//  focus — is drawn as the default one; the dialog's usual default (Yes, OK) goes plain while another has the focus.
+// ================================================================
+(() => {
+  const topDlg = () => { const ovs = [...document.querySelectorAll('.vm-ov')].filter(o => o.offsetParent !== null || getComputedStyle(o).position === 'fixed'); return ovs.sort((a, b) => (+getComputedStyle(a).zIndex || 0) - (+getComputedStyle(b).zIndex || 0)).pop() || null; };
+  const focusables = ov => [...ov.querySelectorAll('button, input:not([type=hidden]), select, textarea, [tabindex]:not([tabindex="-1"])')].filter(e => !e.disabled && e.offsetParent !== null && !e.closest('.ap-title'));
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey) return;
+    const ov = topDlg(); if (!ov) return;
+    const list = focusables(ov); if (!list.length) return;
+    const i = list.indexOf(document.activeElement);
+    const next = list[(i < 0 ? (e.shiftKey ? list.length - 1 : 0) : (i + (e.shiftKey ? -1 : 1) + list.length) % list.length)];
+    e.preventDefault(); e.stopPropagation(); next.focus();
+  }, true);
+  // the default look follows the focused button
+  const saved = new WeakMap();
+  const look = (b, from) => { const cs = getComputedStyle(from); ['background', 'color', 'border-color', 'box-shadow'].forEach(p => b.style.setProperty(p, cs.getPropertyValue(p), 'important')); };
+  const clear = b => ['background', 'color', 'border-color', 'box-shadow'].forEach(p => b.style.removeProperty(p));
+  document.addEventListener('focusin', e => {
+    const b = e.target; const foot = b && b.closest && b.closest('.ap-foot'); if (!foot || !b.classList.contains('ap-btn')) return;
+    const ok = foot.querySelector('.ap-ok'); if (!ok) return;
+    foot.querySelectorAll('.ap-btn').forEach(x => { if (x.dataset.khzDef) { clear(x); delete x.dataset.khzDef; } });
+    if (b === ok) return;
+    const plain = [...foot.querySelectorAll('.ap-btn')].find(x => x !== ok && x !== b) || null;
+    // (the looks taken from the buttons themselves, so every theme keeps its own colours)
+    const okLook = document.createElement('button'); okLook.className = ok.className; okLook.style.cssText = 'position:absolute;left:-9999px;top:0'; foot.appendChild(okLook);
+    look(b, okLook); b.dataset.khzDef = '1'; okLook.remove();
+    if (plain) { look(ok, plain); ok.dataset.khzDef = '1'; }
+  });
+})();
 // ================================================================
 //  PREFERENCES — every category Acrobat has, laid out like Acrobat.
 //  Settings that apply to this app take effect right away; the rest are remembered.
@@ -35181,7 +35451,25 @@ editAnnotText = function (a) {
 const _dragSelectedAW = dragSelected;
 dragSelected = function (d, ps, vx, vy, e) {
   if (d && d.annot && d.annot.type === 'textbox' && d.handle && d.handle.kind === 'b' && Math.hypot(vx - d.start[0], vy - d.start[1]) > 2) d.annot.userW = true;
-  return _dragSelectedAW.apply(this, arguments);
+  const r = _dragSelectedAW.apply(this, arguments);
+  // (2026.12) a text box sized by its handles is never made shorter than its text, like Acrobat: the box stops at the
+  // height its lines need at that width (narrowing it makes it taller as its words wrap). Before, it could be pulled
+  // shorter than its text and the last line ran over its border ("Working space" across the box's foot)
+  try {
+    const a = d && d.annot;
+    if (a && a.type === 'textbox' && d.handle && d.handle.kind === 'b' && !a.rot && Array.isArray(a.pts) && a.pts.length === 2) {
+      const g = annotGeometry(a, ps.vp).find(p => p.k === 'rich' || p.k === 'text');
+      const b = bboxOf(a.pts.map(p => ps.vp.convertToViewportPoint(p[0], p[1])));
+      const need = g && g.needH ? g.needH : 0;
+      if (need > b.h + 0.5) {
+        const up = /n/.test(d.handle.dir || '');   // (pulled from the top: it grows back up; else down)
+        const y0 = up ? b.y + b.h - need : b.y, y1 = up ? b.y + b.h : b.y + need;
+        a.pts = toPdfPts(ps, [[b.x, y0], [b.x + b.w, y1]]);
+        renderPageAnnots(a.page);
+      }
+    }
+  } catch (er) {}
+  return r;
 };
 // …and its outline and handles follow while you type
 document.addEventListener('input', e => {
@@ -35352,6 +35640,14 @@ window.addEventListener('focus', khzSyncBadge);
   }
 })();
 
+
+// (2026.12.602) Acrobat's typed text (Add Text Comment) with a colour of its own (/C): shown as the shade behind the text
+// only while you type in it, like Acrobat — never drawn or saved as a fill (app2b)
+const _annotGeometryTWS = annotGeometry;
+annotGeometry = function (a, vp, forPdf) {
+  if (a && a.tw && a.twShade && !a.fill && !forPdf && state.editingId === a.id) return _annotGeometryTWS.call(this, { ...a, fill: a.twShade }, vp, forPdf);
+  return _annotGeometryTWS.apply(this, arguments);
+};
 // ================================================================
 //  Recognized (scanned) text keeps the colour it had on the scan:
 //  the first time you click into it, the ink colour is read from the picture
@@ -50843,7 +51139,7 @@ if (typeof buildTextBlockObjects === 'function') {
       //  Liberation faces were told apart, and a line in any other face was edited in the box's)
       const itemFam = it => { const fi = khzFontInfo(n, it.fontName); return fi.known ? fi.fam : null; };
       const ocrPage = ops.length > 0 && ops.filter(o => o.ocr).length >= 0.5 * ops.length;
-      const opPts = ops.map((op, k) => { const v = vp.convertToViewportPoint(op.pt[0], op.pt[1]); return { x: v[0], y: v[1], fill: op.fill, k }; }).filter(o => o.fill);
+      const opPts = ops.map((op, k) => { const v = vp.convertToViewportPoint(op.pt[0], op.pt[1]); return { x: v[0], y: v[1], fill: op.fill, k, sh: op.shown }; }).filter(o => o.fill && o.sh !== '');   // (2026.12.602: a piece that draws nothing — "0 0 0 rg () Tj" — changes no letter's colour)
       // (and the colours of text drawn inside forms — a logo's two-colour line, 801)
       ((state.pageFormText && state.pageFormText[n]) || []).forEach((f, i) => { if (!f.fill) return; const v = vp.convertToViewportPoint(f.pt[0], f.pt[1]); opPts.push({ x: v[0], y: v[1], fill: f.fill, k: 1e6 + i }); });
       // (each box's own block: found by its text and place, not by its order — a recognized page's blocks are split into
@@ -50864,7 +51160,7 @@ if (typeof buildTextBlockObjects === 'function') {
       made.forEach((a, bi) => {
         const b = blockFor(a, bi); if (!b || a.runs) return;
         const text = String(a.text), styles = new Array(text.length).fill(null), weight = new Array(text.length).fill(null), slope = new Array(text.length).fill(null), size = new Array(text.length).fill(null), spc = new Array(text.length).fill(null);
-        let cur = 0, any = false; const heavy = new Array(text.length).fill(false);
+        let cur = 0, any = false; const heavy = new Array(text.length).fill(false), placed = [];
         const runOf = {}, lineBase = {}, lineOfPos = q => (text.slice(0, q).match(/\n/g) || []).length;   // (each line's printed baseline)
         const pieces = [], script = new Array(text.length).fill(null), famAt = new Array(text.length).fill(null);   // (each piece's place, for raised and lowered figures)
         b.idxs.slice().sort((p, q) => p - q).forEach(k => {
@@ -50887,6 +51183,7 @@ if (typeof buildTextBlockObjects === 'function') {
               g.w += it.width; g.tw += tw0; g.n += [...it.str].length; g.at.push([at, at + s.length]);
               for (let q = at; q < at + s.length; q++) size[q] = fh0; } }
           const t = pdfjsLib.Util.transform(vp.transform, it.transform), fh = Math.abs(t[3]) || 10;
+          placed.push({ at, s, x: t[4], y: t[5], w: it.width, fh });
           // (a text op that starts where this piece ends — the next word or a bracket in another colour, written right
           //  after it — is the next piece's colour, not a change inside this one: "3892 Bordeaux Dr" then a black ")")
           const half = 0.5 * it.width / Math.max(1, s.length);
@@ -50907,6 +51204,36 @@ if (typeof buildTextBlockObjects === 'function') {
           });
           any = true;
         });
+        // (2026.12.602) colours by the letters each piece draws: a line drawn in pieces of different colours from one
+        // starting point — "0 0 1 rg (F1 - ) Tj 0 0 0 rg (Existing 2" PVC…) Tj" after a single Tm — has every piece recorded
+        // at the line's start (scanContent can't advance the pen without the font's widths), so by position the last colour
+        // won the whole line and the blue "F1 -" came out dark once the box was redrawn (moved, edited). Each line's pieces,
+        // in the order they're drawn, are found in the line's letters one after another, and each colour starts at its
+        // piece's first letter, like Acrobat's. A line whose pieces can't all be found keeps the colours by position above.
+        { const lines = [];
+          placed.slice().sort((p, q) => p.y - q.y || p.x - q.x).forEach(pc => { const L = lines.find(l => Math.abs(l.y - pc.y) < 0.4 * Math.min(l.fh, pc.fh)); if (L) L.list.push(pc); else lines.push({ y: pc.y, fh: pc.fh, list: [pc] }); });
+          lines.forEach(L => {
+            L.list.sort((p, q) => p.x - q.x);
+            const x0 = L.list[0].x, x1 = Math.max(...L.list.map(pc => pc.x + pc.w));
+            const lops = opPts.filter(o => Math.abs(o.y - L.y) < 0.4 * L.fh && o.x >= x0 - 0.6 && o.x < x1).sort((p, q) => (p.x - q.x) || (p.k - q.k));   // (left to right; pieces from one point in drawing order)
+            if (!lops.length || lops.some(o => typeof o.sh !== 'string')) return;
+            const pos = [], chars = []; L.list.forEach(pc => { for (let q = 0; q < pc.s.length; q++) if (!/\s/.test(pc.s[q])) { pos.push(pc.at + q); chars.push(pc.s[q]); } });
+            const line = chars.join(''), starts = []; let cur2 = 0, ok = true;
+            lops.forEach((o, j) => {
+              if (!ok) return; const t2 = o.sh.replace(/\s+/g, ''); if (!t2) return;
+              let p = line.indexOf(t2, cur2);
+              // (the last piece may run on past the line's letters the PDF engine gave this block)
+              if (p < 0 && j === lops.length - 1) { for (let q = cur2; q < line.length; q++) if (t2.startsWith(line.slice(q))) { p = q; break; } }
+              if (p < 0) { ok = false; return; }
+              starts.push([p, o.fill]); cur2 = p + Math.min(t2.length, line.length - p);
+            });
+            if (!ok || !starts.length) return;
+            const from = Math.min(...L.list.map(pc => pc.at)), to = Math.max(...L.list.map(pc => pc.at + pc.s.length));
+            for (let q = from; q < to; q++) styles[q] = null;
+            starts.forEach(([p, fill], j) => { const e = j + 1 < starts.length ? starts[j + 1][0] : chars.length; for (let c = p; c < e; c++) styles[pos[c]] = fill; if (p === 0) for (let q = from; q < pos[0]; q++) styles[q] = fill; });
+            any = true;
+          });
+        }
         // letters printed twice (to look heavier) get the next heavier face when there is one
         const fam = String(a.family || ''), up = { 'f:Roboto Condensed Light': 'f:Roboto Condensed', 'f:Swis721 LtCn BT': 'f:Swis721 Cn BT', 'f:Swis721 Lt BT': 'f:Swis721 BT', 'f:Swis721 LtEx BT': 'f:Swis721 Ex BT', 'f:Swis721 Th BT': 'f:Swis721 Lt BT' }[fam];
         const upOk = up && (up === 'f:Roboto Condensed' || (typeof sysFonts !== 'undefined' && (sysFonts.detected.has(up.slice(2)) || sysFonts.local.has(up.slice(2)))));
@@ -51359,6 +51686,48 @@ function khzLoadRO(bytes, opts = {}) {
   }
   // a caller that doesn't accept encrypted files gets the same refusal pdf-lib gives
   return khzRoCache.get(k).then(doc => { if (!opts.ignoreEncryption && doc.isEncrypted) throw new Error('Input document to `PDFDocument.load` is encrypted. You can use `PDFDocument.load(..., { ignoreEncryption: true })` if you wish to load the document anyways.'); return doc; });
+}
+
+// (2026.12.602) lines set at uneven distances — a paragraph and, further down, a line of its own ("Existing 400 amp
+// meter-main …" four lines 1.2 apart, then "Generator location per site plan, NOT TO SCALE." 1.8 below): each line keeps its
+// printed place, like Acrobat. The box took one line spacing for all — the average, 1.32 — so its lines came out spread
+// apart, each a little lower than printed (2.5 px by the 3rd line at 100 %): the typing box's lines (and its selection)
+// stood below the page's letters, and once the text was changed KHZ drew them there. Each line gets its own height (the
+// runs' lh, app2f fillRichBox: two lines' baselines stand half of each one's height apart), worked out down the lines from
+// the usual distance, so every baseline lands where it is printed; the box's line spacing is the usual distance
+if (typeof buildTextBlockObjects === 'function') {
+  const _btbLH = buildTextBlockObjects;
+  buildTextBlockObjects = async function (n) {
+    const r = await _btbLH.apply(this, arguments);
+    try {
+      const ps = state.pages[n]; if (!ps) return r;
+      state.annotations.forEach(a => {
+        if (a.page !== n || a.type !== 'text-block' || !a.untouched || a.wrap || a.rot || a.sideways || !a.fontSize) return;
+        const text = String(a.text || ''), nl = text.split('\n').length; if (nl < 3) return;
+        if (a.runs && a.runs.some(rn => rn.s && (rn.s.lh || rn.s.fontSize))) return;   // (lines of their own sizes: done already)
+        const t = (state.textBlockIndex || []).find(x => x.id === a.id); if (!t || !t.lineBoxes || !t.lineBoxes.length) return;
+        if (t.lineBoxes.some(b => !b.dir || Math.abs(b.dir[1]) > 0.01 || b.dir[0] < 0)) return;
+        const fs = a.fontSize, bases = [];
+        t.lineBoxes.forEach(b => { const y = b.base[1]; if (!bases.some(v => Math.abs(v - y) < 0.3 * fs)) bases.push(y); });
+        if (bases.length !== nl) return;
+        bases.sort((p, q) => q - p);   // (top line first: PDF y counts up)
+        const g = []; for (let i = 0; i + 1 < bases.length; i++) g.push(bases[i] - bases[i + 1]);
+        const med = g.slice().sort((p, q) => p - q)[g.length >> 1];
+        if (!(med > 0.8 * fs && med < 2.5 * fs) || g.every(v => Math.abs(v - med) <= 0.1 * med)) return;
+        const lh = [med]; for (let i = 0; i < g.length; i++) lh.push(2 * g[i] - lh[i]);
+        if (lh.some(v => v < 0.9 * fs || v > 6 * fs)) return;
+        const runs = a.runs && a.runs.length ? a.runs : [{ t: text, s: {} }], out = [];
+        let line = 0;
+        runs.forEach(rn => { const s0 = String(rn.t || ''); let i = 0;
+          while (i < s0.length) { let j = s0.indexOf('\n', i); j = j < 0 ? s0.length : j + 1;
+            out.push({ t: s0.slice(i, j), s: { ...(rn.s || {}), lh: +lh[Math.min(line, lh.length - 1)].toFixed(3) } });
+            if (s0[j - 1] === '\n') line++; i = j; } });
+        a.runs = out; a.lineH = med;
+        a.origRuns = JSON.parse(JSON.stringify(a.runs));
+      });
+    } catch (e) { console.warn('uneven line spacing', e); }
+    return r;
+  };
 }
 // ================================================================
 //  C41: big drawing sets (Drawings.pdf: 88 sheets 36 x 24 in, ~65 MB) open and redraw quickly
@@ -55496,6 +55865,7 @@ let khzEditSelStart = null;
   };
   function clear() {
     if (bar) { bar.remove(); bar = null; }
+    if (bandsEl) { bandsEl.remove(); bandsEl = null; }
     if (!layer) return;
     const sel = window.getSelection(); if (sel && sel.rangeCount && layer.contains(sel.anchorNode)) sel.removeAllRanges();
     layer.remove(); layer = null; ps0 = null; kept = null;
@@ -55693,12 +56063,63 @@ let khzEditSelStart = null;
   colorPreview = function (v) { if (!on()) return _colorPreview.apply(this, arguments); $('fp-color-sw').style.background = v; setChars('color', v, true); };
   colorCommit = function (v) { if (!on()) return _colorCommit.apply(this, arguments); setChars('color', v); };
 
+  // (2026.12.602) the blue is drawn where the page's letters are, like the Select tool's (app1 khzSelBands): the see-through
+  // copies are laid out in a stand-in face, and a line of it can come out a letter or two shorter than the printed one
+  // ("CONDUIT: SCH 40 RIGID PVC • UL…", a recognized "I certify that the information…"): the browser's own selection
+  // colour ended before the line's last letters. Each selected piece is drawn as a band, stretched along its row from the
+  // copy's row to the printed row (text not yet changed, upright); changed text keeps the copy's own rows
+  let bandsEl = null, bandsRaf = 0;
+  const rowsOf = list => { const rows = []; list.slice().sort((p, q) => p.y0 - q.y0 || p.x0 - q.x0).forEach(b => { const h = b.y1 - b.y0, R = rows.find(R => Math.min(R.y1, b.y1) - Math.max(R.y0, b.y0) > 0.5 * Math.min(h, R.y1 - R.y0)); if (R) { R.x0 = Math.min(R.x0, b.x0); R.x1 = Math.max(R.x1, b.x1); R.y0 = Math.min(R.y0, b.y0); R.y1 = Math.max(R.y1, b.y1); } else rows.push({ ...b }); }); return rows.sort((p, q) => p.y0 - q.y0); };
+  const drawBands = () => {
+    bandsRaf = 0;
+    if (!layer || !ps0 || !layer.isConnected) { if (bandsEl) bandsEl.textContent = ''; return; }
+    const w = ps0.wrapper;
+    if (!bandsEl || bandsEl.parentNode !== w) { if (bandsEl) bandsEl.remove(); bandsEl = document.createElement('div'); bandsEl.className = 'khz-etl-bands'; w.insertBefore(bandsEl, layer); }
+    bandsEl.textContent = '';
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount || sel.isCollapsed || !layer.contains(sel.anchorNode)) return;
+    const rg = sel.getRangeAt(0), wb = w.getBoundingClientRect(), k = w.offsetWidth ? wb.width / w.offsetWidth : 1, vp = ps0.vp;
+    const loc = b => ({ x0: (b.left - wb.left) / k, x1: (b.right - wb.left) / k, y0: (b.top - wb.top) / k, y1: (b.bottom - wb.top) / k });
+    const rectsOf = r => [...r.getClientRects()].filter(b => b.width > 0 && b.height > 0).map(loc);
+    const out = [];
+    boxes().forEach(el => {
+      if (!rg.intersectsNode(el)) return;
+      const r = document.createRange(); r.selectNodeContents(el);
+      if (el.contains(rg.startContainer)) r.setStart(rg.startContainer, rg.startOffset);
+      if (el.contains(rg.endContainer)) r.setEnd(rg.endContainer, rg.endOffset);
+      if (r.collapsed) return;
+      const picked = rectsOf(r);
+      let rows = null, drawn = null;
+      const a = state.annotations.find(x => x.id === el.dataset.id), t = a && a.untouched && !a.rot && vp && !vp.rotation && (state.textBlockIndex || []).find(x => x.id === a.id);
+      if (t && t.lineBoxes && t.lineBoxes.length && t.lineBoxes.every(b => !b.dir || Math.abs(b.dir[1]) < 0.01)) {
+        const all = document.createRange(); all.selectNodeContents(el);
+        rows = rowsOf(rectsOf(all));
+        drawn = rowsOf(t.lineBoxes.map(b => { const P = vp.convertToViewportPoint(b.x0 + 0.5, b.y0 + 0.5), Q = vp.convertToViewportPoint(b.x1 - 0.5, b.y1 - 0.5); return { x0: Math.min(P[0], Q[0]), x1: Math.max(P[0], Q[0]), y0: Math.min(P[1], Q[1]), y1: Math.max(P[1], Q[1]) }; }));
+        if (rows.length !== drawn.length) rows = drawn = null;
+      }
+      picked.forEach(b => {
+        if (rows) { const i = rows.findIndex(R => Math.min(R.y1, b.y1) - Math.max(R.y0, b.y0) > 0.5 * Math.min(b.y1 - b.y0, R.y1 - R.y0));
+          if (i >= 0 && rows[i].x1 > rows[i].x0) { const R = rows[i], D = drawn[i], f = x => D.x0 + (x - R.x0) * (D.x1 - D.x0) / (R.x1 - R.x0); b = { ...b, x0: f(b.x0), x1: f(b.x1) }; } }
+        out.push(b);
+      });
+    });
+    const bands = []; out.sort((p, q) => p.y0 - q.y0 || p.x0 - q.x0).forEach(b => { const c = bands.find(B => Math.min(B.y1, b.y1) - Math.max(B.y0, b.y0) > 0.5 * Math.min(b.y1 - b.y0, B.y1 - B.y0) && b.x0 - B.x1 <= 0.5 * (b.y1 - b.y0) && B.x0 - b.x1 <= 0.5 * (b.y1 - b.y0)); if (c) { c.x0 = Math.min(c.x0, b.x0); c.x1 = Math.max(c.x1, b.x1); c.y0 = Math.min(c.y0, b.y0); c.y1 = Math.max(c.y1, b.y1); } else bands.push({ ...b }); });
+    bands.forEach(b => { if (b.x1 <= b.x0 || b.y1 <= b.y0) return; const d = document.createElement('div'); d.className = 'khz-etl-band'; d.style.cssText = `left:${b.x0}px;top:${b.y0}px;width:${b.x1 - b.x0}px;height:${b.y1 - b.y0}px`; bandsEl.appendChild(d); });
+  };
+  document.addEventListener('selectionchange', () => { if ((layer || (bandsEl && bandsEl.firstChild)) && !bandsRaf) bandsRaf = requestAnimationFrame(() => { try { drawBands(); } catch (e) { bandsRaf = 0; } }); });
+  // (zoomed or scrolled with text selected across boxes: drawn again, as for the typing box below)
+  { let w = 0, key = '';
+    const keyOf = () => { if (!layer || !layer.isConnected || !ps0) return ''; const b = ps0.wrapper.getBoundingClientRect(), f = layer.firstChild && layer.firstChild.getBoundingClientRect(); return [b.left, b.top, b.width, b.height, f ? f.left : 0, f ? f.top : 0, f ? f.width : 0].map(v => v.toFixed(1)).join(','); };
+    const tick = () => { w = 0; if (!bandsEl || !bandsEl.firstChild) { key = ''; return; } const k = keyOf(); if (k !== key) { key = k; if (!bandsRaf) bandsRaf = requestAnimationFrame(() => { try { drawBands(); } catch (e) { bandsRaf = 0; } }); } w = requestAnimationFrame(tick); };
+    document.addEventListener('selectionchange', () => { if (!w) w = requestAnimationFrame(tick); }); }
+
   const st = document.createElement('style');
   st.textContent = `.khz-etl { position:absolute; inset:0; z-index:19; pointer-events:none; }
     .khz-etl-box { position:absolute; color:transparent !important; caret-color:transparent; -webkit-user-select:text; user-select:text; pointer-events:none; }
     .khz-etl-box * { color:transparent !important; text-decoration:none !important; }
     .khz-etl.khz-on { z-index:40; } .khz-etl.khz-on .khz-etl-box { pointer-events:auto; }
-    .khz-etl-box::selection, .khz-etl-box *::selection { background:rgba(40,118,194,.42); color:transparent; }
+    .khz-etl-box::selection, .khz-etl-box *::selection { background:transparent; color:transparent; }
+    .khz-etl-bands { position:absolute; inset:0; z-index:19; pointer-events:none; user-select:none; } .khz-etl-band { position:absolute; background:rgba(40,118,194,.42); }
     #khz-etl-bar { position:fixed; z-index:100050; display:flex; align-items:center; gap:2px; padding:5px 8px; background:#1f1f1f; border:1px solid #3a3a3a; border-radius:6px; box-shadow:0 4px 14px rgba(0,0,0,.45); }
     #khz-etl-bar button { width:34px; height:30px; display:flex; align-items:center; justify-content:center; background:none; border:0; border-radius:4px; color:#b8b8b8; cursor:default; padding:0; }
     #khz-etl-bar button:hover { color:#fff; background:#333; }
@@ -55780,6 +56201,65 @@ let khzEditSelStart = null;
   })(setAnnotProp);
 
   // (pointing at a note shows its author and text: the comments' hover tip, app105 M9)
+}
+
+// (2026.12.602) typing in a text: the selection is drawn round the letters, like Acrobat. The browser paints a
+// contenteditable's selection over each whole line box (the line spacing's height, 1.3 × the letters for a box set
+// 1.30), so the blue ran from the tops of the capitals well down past the baseline to the next line and looked low on
+// the text (Brandon's video 20261215-0029). The selected letters' own boxes (ascent to descent of the face, about
+// centred on the letters) are drawn instead, in a layer just under the typing box; a turned typing box keeps the
+// browser's own selection (its boxes would come out square to the page)
+{
+  let ov = null, raf = 0, ed = null;
+  const off = () => { if (ov) ov.textContent = ''; if (ed) ed.classList.remove('khz-edsel'); ed = null; };
+  let draw = () => {
+    raf = 0;
+    const sel = window.getSelection();
+    const node = sel && sel.rangeCount ? sel.anchorNode : null;
+    const el = node && (node.nodeType === 1 ? node : node.parentElement);
+    const e2 = el && el.closest ? el.closest('.inline-editor') : null;
+    if (!e2 || sel.isCollapsed || !e2.isConnected || /rotate/.test(e2.style.transform || '')) { off(); return; }
+    if (ed && ed !== e2) ed.classList.remove('khz-edsel');
+    ed = e2;
+    const host = ed.offsetParent || ed.parentNode; if (!host) { off(); return; }
+    if (!ov) { ov = document.createElement('div'); ov.className = 'khz-edsel-layer'; }
+    if (ed.parentNode === host) { if (ov.nextSibling !== ed) host.insertBefore(ov, ed); } else if (ov.parentNode !== host) host.appendChild(ov);
+    const hb = host.getBoundingClientRect(), k = host.offsetWidth ? hb.width / host.offsetWidth : 1;
+    const rg = sel.getRangeAt(0), r = document.createRange();
+    r.selectNodeContents(ed);
+    if (ed.contains(rg.startContainer)) r.setStart(rg.startContainer, rg.startOffset);
+    if (ed.contains(rg.endContainer)) r.setEnd(rg.endContainer, rg.endOffset);
+    const boxes = [];
+    const tw = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+    for (let t = tw.nextNode(); t; t = tw.nextNode()) {
+      if (!r.intersectsNode(t) || !t.data.length) continue;
+      const q = document.createRange(); q.selectNodeContents(t);
+      if (t === r.startContainer) q.setStart(t, r.startOffset);
+      if (t === r.endContainer) q.setEnd(t, r.endOffset);
+      if (q.collapsed) continue;
+      for (const b of q.getClientRects()) if (b.width > 0 && b.height > 0) boxes.push({ x0: (b.left - hb.left) / k, x1: (b.right - hb.left) / k, y0: (b.top - hb.top) / k, y1: (b.bottom - hb.top) / k });
+    }
+    const bands = [];
+    boxes.sort((p, q) => p.y0 - q.y0 || p.x0 - q.x0).forEach(b => { const c = bands.find(B => Math.min(B.y1, b.y1) - Math.max(B.y0, b.y0) > 0.5 * Math.min(b.y1 - b.y0, B.y1 - B.y0) && b.x0 - B.x1 <= 0.5 * (b.y1 - b.y0)); if (c) { c.x0 = Math.min(c.x0, b.x0); c.x1 = Math.max(c.x1, b.x1); c.y0 = Math.min(c.y0, b.y0); c.y1 = Math.max(c.y1, b.y1); } else bands.push({ ...b }); });
+    ov.textContent = '';
+    bands.forEach(b => { const d = document.createElement('div'); d.className = 'khz-edsel-band'; d.style.cssText = `left:${b.x0}px;top:${b.y0}px;width:${Math.max(1, b.x1 - b.x0)}px;height:${b.y1 - b.y0}px`; ov.appendChild(d); });
+    ed.classList.add('khz-edsel');
+  };
+  const soon = () => { if (!raf) raf = requestAnimationFrame(() => { try { draw(); } catch (e) { raf = 0; off(); } }); };
+  // (zoomed, scrolled or the box laid out again while something is selected: drawn again — the bands stayed at the old
+  //  zoom's size and place until the selection changed. Watched only while bands show)
+  let wraf = 0, wkey = '';
+  const keyOf = () => { if (!ed || !ed.isConnected) return ''; const r = ed.getBoundingClientRect(), h = (ed.offsetParent || ed.parentNode); const hb = h && h.getBoundingClientRect ? h.getBoundingClientRect() : { width: 0, height: 0 }; return [r.left, r.top, r.width, r.height, hb.width, hb.height].map(v => v.toFixed(1)).join(','); };
+  const watch = () => { wraf = 0; if (!ov || !ov.firstChild || !ed) { wkey = ''; return; } const k = keyOf(); if (k !== wkey) { wkey = k; soon(); } wraf = requestAnimationFrame(watch); };
+  const _draw0 = draw; draw = function () { _draw0(); wkey = keyOf(); if (!wraf && ov && ov.firstChild) wraf = requestAnimationFrame(watch); };
+  document.addEventListener('selectionchange', soon);
+  document.addEventListener('input', e => { if (e.target && e.target.classList && e.target.classList.contains('inline-editor')) soon(); }, true);
+  const st = document.createElement('style');
+  st.textContent = `.inline-editor.khz-edsel::selection, .inline-editor.khz-edsel ::selection { background:transparent !important; }
+    .khz-edsel-layer { position:absolute; inset:0; z-index:19; pointer-events:none; user-select:none; }
+    .khz-edsel-band { position:absolute; background:rgba(33,122,168,.45); }
+    body.khz-syssel .khz-edsel-band { background:Highlight; opacity:.45; }`;
+  document.head.appendChild(st);
 }
 // ================================================================
 //  EDIT PDF: A HIGHLIGHT ON TEXT STAYS ON THAT TEXT, like Acrobat. Highlighting letters in Edit PDF (the text menu's
@@ -59599,7 +60079,7 @@ function khzOcCore(api) {
   // the page's pictures (in drawing order, those inside forms too) and its own drawings, read once per page
   function objList(r) {
     if (r.objs) return r.objs;
-    const imgs = [], paths = [];
+    const imgs = [], paths = [], texts = [];
     const rec = (o, F, nested) => ({ obj: o, m: objMatrix(o) || IDM6.slice(), F, nested, off: false, D: null, st: null });
     if (r.under) imgs.push(rec(r.under.obj, IDM6, false));   // (the kept page photo: the page's first picture)
     const walk = (holder, form, F) => {
@@ -59609,11 +60089,14 @@ function khzOcCore(api) {
         const t = P.FPDFPageObj_GetType(o);
         if (t === 3) { const x = rec(o, F, form); const M = then(x.m, F); const xs = [M[4], M[0] + M[4], M[2] + M[4], M[0] + M[2] + M[4]], ys = [M[5], M[1] + M[5], M[3] + M[5], M[1] + M[3] + M[5]]; x.box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; imgs.push(x); }
         else if (t === 2 && !form) { const x = rec(o, F, false); x.b = getN((a, b, c, d) => P.FPDFPageObj_GetBounds(o, a, b, c, d), 4, api.getF32); if (x.b) paths.push(x); }
+        // (2026.12) the page's text, for Edit PDF in memory: its bounds on the page (inside a form, through the form's placement)
+        else if (t === 1) { const x = rec(o, F, form), b = getN((a, b2, c, d) => P.FPDFPageObj_GetBounds(o, a, b2, c, d), 4, api.getF32);
+          if (b) { const q = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(([u, v]) => [u * F[0] + v * F[2] + F[4], u * F[1] + v * F[3] + F[5]]), xs = q.map(p => p[0]), ys = q.map(p => p[1]); x.b = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; texts.push(x); } }
         else if (t === 5) { const fm = objMatrix(o); if (fm) walk(o, true, then(fm, F)); }
       }
     };
     walk(r.page, false, IDM6);
-    return (r.objs = { imgs, paths });
+    return (r.objs = { imgs, paths, texts });
   }
   const near = (a, b, t) => a.every((v, i) => Math.abs(v - b[i]) <= t);
   function pickImg(L, e) {
@@ -59639,6 +60122,30 @@ function khzOcCore(api) {
     }
     return c[e.rank || 0] || null;
   }
+  // (2026.12) a text box of the page that KHZ draws itself (moved, edited): the page's text pieces on its lines — e.boxes,
+  // each line's box on the page. A piece belongs to it when it stands on one of its lines (its middle height within the
+  // line) and lies along it within the line's ends; a piece that stands on the line but runs past its ends is shared with
+  // other text, and the box isn't found (the file is rebuilt instead, as before). So is a line no piece was found on
+  function pickTexts(L, e) {
+    const g = 1.5, out = [];
+    // (the pieces of one line read as two — a word in another colour, a wide space: "S = service conductors" and "F = …" —
+    //  are one line here: the page can draw them as one piece, and measured against the first part alone it ran past its end)
+    const boxes = [];
+    (e.boxes || []).slice().sort((p, q) => p[0] - q[0]).forEach(b => {
+      const h = b[3] - b[1], m = boxes.find(o => Math.min(o[3], b[3]) - Math.max(o[1], b[1]) >= 0.6 * Math.min(h, o[3] - o[1]) && b[0] - o[2] < 2 * h);
+      if (m) { m[0] = Math.min(m[0], b[0]); m[1] = Math.min(m[1], b[1]); m[2] = Math.max(m[2], b[2]); m[3] = Math.max(m[3], b[3]); } else boxes.push(b.slice());
+    });
+    for (const x of L.texts || []) {
+      const cy = (x.b[1] + x.b[3]) / 2, h = x.b[3] - x.b[1];
+      // (lines set close overlap a little: the one whose middle is nearest)
+      const line = boxes.filter(b => cy >= b[1] - 0.25 * h && cy <= b[3] + 0.25 * h && x.b[2] > b[0] - g && x.b[0] < b[2] + g).sort((p, q) => Math.abs((p[1] + p[3]) / 2 - cy) - Math.abs((q[1] + q[3]) / 2 - cy))[0];
+      if (!line) continue;
+      if (x.b[0] < line[0] - g - 0.15 * h || x.b[2] > line[2] + g + 0.15 * h) return null;   // (shared with other text)
+      out.push(x);
+    }
+    if (!out.length || !boxes.every(b => out.some(x => (x.b[1] + x.b[3]) / 2 >= b[1] - 0.5 && (x.b[1] + x.b[3]) / 2 <= b[3] + 0.5 || x.b[1] <= b[3] && x.b[3] >= b[1]))) return null;
+    return out;
+  }
   function editObj(x, off, D) {
     if (x.off !== off) { P.FPDFPageObj_SetIsActive(x.obj, off ? 0 : 1); x.off = off; }
     const same = (A, B) => (!A && !B) || (!!A && !!B && A.every((v, i) => Math.abs(v - B[i]) < 1e-7));
@@ -59653,8 +60160,13 @@ function khzOcCore(api) {
     const key = JSON.stringify(edits); if (key === (r.edits || '[]')) return true;
     if (edits.length && !(P.FPDFPageObj_SetIsActive && P.FPDFPageObj_SetMatrix && P.FPDFPageObj_GetBounds)) return false;   // (a PDFium without them)
     const L = objList(r), want = new Map();
-    for (const e of edits) { const x = e.k === 'img' ? pickImg(L, e) : pickPath(L, e); if (!x || want.has(x)) return false; want.set(x, e); }
-    for (const x of L.imgs.concat(L.paths)) { const e = want.get(x); if (e || x.off || x.D) editObj(x, !!(e && e.off), e && e.D ? e.D : null); }
+    r.badEdit = null;
+    for (let k = 0; k < edits.length; k++) { const e = edits[k];
+      // (2026.12: which edit wasn't found goes back with the answer — a text box the engine can't take out on its own is
+      //  left to the screen, the rest stays in memory)
+      if (e.k === 'txt') { const xs = pickTexts(L, e); if (!xs || xs.some(x => want.has(x))) { r.badEdit = k; return false; } xs.forEach(x => want.set(x, e)); continue; }
+      const x = e.k === 'img' ? pickImg(L, e) : pickPath(L, e); if (!x || want.has(x)) { r.badEdit = k; return false; } want.set(x, e); }
+    for (const x of L.imgs.concat(L.paths, L.texts || [])) { const e = want.get(x); if (e || x.off || x.D) editObj(x, !!(e && e.off), e && e.D ? e.D : null); }
     r.edits = key; return true;
   }
   function setHidden(r, hide) {   // markups KHZ draws itself are left out of the page drawing (pdf.js: annotationStorage noView)
@@ -59689,7 +60201,7 @@ function khzOcCore(api) {
       return null;
     };
     const at = pathTo(r.page, false); if (!at) return plain({ rid: m.rid, fallback: 'layer not found' });
-    const already = L.imgs.concat(L.paths).filter(y => y.off).map(y => y.obj), changed = [];
+    const already = L.imgs.concat(L.paths, L.texts || []).filter(y => y.off).map(y => y.obj), changed = [];   // (2026.12: page text KHZ draws itself, hidden, stays hidden)
     const off = o => { if (already.some(q => sameObj(q, o))) return; P.FPDFPageObj_SetIsActive(o, 0); changed.push(o); };
     let holder = r.page, form = false;
     at.forEach((k, depth) => {
@@ -59800,7 +60312,7 @@ function khzOcCore(api) {
       // (the form handling draws a page only upright and unturned: a turned page with form fields goes to pdf.js)
       { const Mt = then(inv(r.base), m.t); if (d.form && r.widgets && !(Math.abs(Mt[1]) < 1e-6 && Math.abs(Mt[2]) < 1e-6 && Mt[0] > 0 && Mt[3] > 0)) return plain({ rid: m.rid, fallback: 'form field on a turned page' }); }
       setHidden(r, m.hide || []);
-      if (!setEdits(r, m.edits || [])) return plain({ rid: m.rid, fallback: 'edit not found' });   // (2402: Edit PDF in memory, above)
+      if (!setEdits(r, m.edits || [])) return plain({ rid: m.rid, fallback: 'edit not found', bad: r.badEdit });   // (2402: Edit PDF in memory, above)
       if (m.layer) return layerOver(r, m);   // (2402: only what's drawn over a picture being dragged, layerOver above)
       const M = then(inv(r.base), m.t);
       const bmp = P.FPDFBitmap_Create(m.w, m.h, 1); P.FPDFBitmap_FillRect(bmp, 0, 0, m.w, m.h, r.under ? 0 : fill(m.bg));
@@ -60235,6 +60747,12 @@ function khzOcRender(page, params, orig, self, args) {
       if (params._khzOnly) throw new Error('Overclock: ' + (r.fallback || r.error));   // (app297's layers: no other way)
       if (r.error) console.warn('KHZ Overclock: page', page._pageIndex + 1, r.error);
       // (2402) a page whose in-memory edits no engine could make: Edit PDF goes back to rebuilding the file (app2e)
+      { const ne = state.khzNE, bad = ne && r.bad != null ? (ne.pages[page._pageIndex + 1] || [])[r.bad] : null;
+        // (2026.12: a text box the engine couldn't find: only that one is left to the screen — covered where it was until the
+        //  file is saved — and the page drawn again without it in the edits; one such box turned Edit PDF in memory off for
+        //  the whole document, and every picture moved after it left a white shape for 1–2 s)
+        if (bad && bad.k === 'txt' && bad.id && ne.doc === page._khzDoc) { console.warn('Edit PDF in memory: page', page._pageIndex + 1, 'text not found — covered on screen'); if (state._khzNeTxtOff && state._khzNeTxtOff.gen !== state.docGen) state._khzNeTxtOff = null; (state._khzNeTxtOff = state._khzNeTxtOff || Object.assign(new Set(), { gen: state.docGen })).add(bad.id); setTimeout(() => { try { syncContent(); } catch (e) {} }, 0); khzOc.stats.pdfjs++; return std('text not found'); }
+      }
       { const ne = state.khzNE; if (ne && ne.doc === page._khzDoc && (ne.pages[page._pageIndex + 1] || []).length) { console.warn('Edit PDF in memory: page', page._pageIndex + 1, r.fallback || r.error, '— rebuilding the file instead'); state._khzNeOff = state.docGen; setTimeout(() => { try { syncContent(); } catch (e) {} }, 0); } }
       khzOc.stats.pdfjs++; (khzOc.stats.why = khzOc.stats.why || {})[r.fallback || 'error'] = ((khzOc.stats.why || {})[r.fallback || 'error'] || 0) + 1;
       return std(r.fallback || r.error);
@@ -65904,6 +66422,10 @@ async function khzOcrSymbols(placed, px, left, dict) {
         // (leaving out marks that lie in another word's box: "=" boxed over the left leg of the π read beside it)
         const ownedBy = w => placed.some(q => q !== p && q.pb && !q.frame && Math.min(q.pb.x1, w.x1) - Math.max(q.pb.x0, w.x0) > 0.5 * (w.x1 - w.x0) && Math.min(q.pb.y1, p.pb.y1) - Math.max(q.pb.y0, p.pb.y0) > 0.4 * (p.pb.y1 - p.pb.y0));
         if (got.words.length > 1) got.words = got.words.filter(w => !ownedBy(w));
+        // (2026.12: an inch mark the reader read as one '"' is one mark, though its two ticks stand apart in the print —
+        //  told tick by tick it came out "48''", "30''" in a typewriter face)
+        if (/["\u201c\u201d\u2033]/.test(t) && !/['\u2018\u2019\u2032]{2}/.test(t)) { const ws = []; got.words.forEach(w => { const pv = ws[ws.length - 1]; if (pv && /^['\u2018\u2019\u2032]$/.test(w.txt) && /['\u2018\u2019\u2032]$/.test(pv.txt)) ws[ws.length - 1] = { ...pv, txt: pv.txt + w.txt, x1: w.x1 }; else ws.push({ ...w }); });
+          ws.forEach(w => { w.txt = w.txt.replace(/['\u2018\u2019\u2032]{2}/g, '"'); }); if (ws.map(w => w.txt).join('').replace(/\s/g, '') === t.replace(/\s/g, '')) got.words = ws; }
         placed.splice(i, 1, ...got.words.map(w => ({ ...p, ...onLine(L, p, w.txt, { ...p.pb, x0: w.x0, x1: w.x1 }), sym: true, b: { ...p.b, x0: w.x0, x1: w.x1 }, pb: { ...p.pb, x0: w.x0, x1: w.x1 }, txt: w.txt })));
         continue;
       }
@@ -66200,7 +66722,15 @@ function khzOcrTimes(placed, px) {
     for (let y = Math.max(0, Math.floor(q.pb.y0)); y < Math.min(H, Math.ceil(q.pb.y1) + 2); y++) for (let x = Math.max(0, Math.floor(q.pb.x0)); x < Math.min(W, Math.ceil(q.pb.x1)); x++) { const i = (y * W + x) * 4; if (Math.abs(D[i] - fg[0]) + Math.abs(D[i + 1] - fg[1]) + Math.abs(D[i + 2] - fg[2]) < Math.abs(D[i] - bg[0]) + Math.abs(D[i + 1] - bg[1]) + Math.abs(D[i + 2] - bg[2])) { if (y > y1) y1 = y; } }
     if (y1 < 0) continue;
     // (2026.11.701: the figures' line, where they stand — a fraction's box reaches lower or higher than its line: '48" x 3½"')
-    const ft = r => r.basePx || r.pb.y1, foot = L ? Math.max(ft(L), ft(R)) : ft(R), lift = foot - (y1 + 1);
+    // (2026.12: where the line stands under the cross itself, between the figures either side — a fax's lines run a little
+    //  uphill: measured from the lower of the two feet, the x of '48" x 30"' stood off it and came out ×)
+    // (each figure's foot from its own ink — the middle of its columns' lowest inked pixels — not the guessed line: on a fax
+    //  the figures' line was put 3 px under their print)
+    const inkFoot = r => { const c = r.colors || q.colors, fr = c.fg.map(v => v * 255), br = c.bg.map(v => v * 255), feet = [];
+      for (let x = Math.max(0, Math.floor(r.pb.x0)); x < Math.min(W, Math.ceil(r.pb.x1)); x++) { let f = -1; for (let y = Math.max(0, Math.floor(r.pb.y0)); y < Math.min(H, Math.ceil(r.pb.y1) + 2); y++) { const i = (y * W + x) * 4; if (Math.abs(D[i] - fr[0]) + Math.abs(D[i + 1] - fr[1]) + Math.abs(D[i + 2] - fr[2]) < Math.abs(D[i] - br[0]) + Math.abs(D[i + 1] - br[1]) + Math.abs(D[i + 2] - br[2])) f = y; } if (f >= 0) feet.push(f + 1); }
+      feet.sort((a, b) => a - b); return feet.length >= 3 ? feet[Math.floor(0.75 * feet.length)] : null; };
+    const ft = r => inkFoot(r) || r.basePx || r.pb.y1, mx = r => (r.pb.x0 + r.pb.x1) / 2, qx = mx(q);
+    const foot = L ? (mx(R) - mx(L) > 1 ? ft(L) + (ft(R) - ft(L)) * Math.min(1, Math.max(0, (qx - mx(L)) / (mx(R) - mx(L)))) : Math.max(ft(L), ft(R))) : ft(R), lift = foot - (y1 + 1);
     // (a × stands a twentieth to a tenth of the letter size off the line — 0.03 in DejaVu, 0.11 in Arial — an x on it)
     const want = lift >= Math.max(1.5, 0.04 * S) ? '\u00d7' : lift <= 0.015 * S ? (q.txt === 'X' ? 'X' : 'x') : null;
     if (want && want !== q.txt) { q.txt = want; q.sym = want === '\u00d7'; if (q.w) q.w = { ...q.w, text: want }; }
@@ -66726,6 +67256,21 @@ function khzOcrForeignStrokes(placed, px) {
 // as read — "Ill1", "l1I", "lb", a lone "I" or "l".
 function khzOcrStrokes(placed, px, dict) {
   const W = px.width, H = px.height, D = px.data;
+  // (2026.12: a wide stroke is a 1 only where its top reaches out to one side — the 1's flag. A serif face's capital I is
+  //  as wide, its bars top and foot standing out evenly both sides of the stem: "INV-50418" came out "1NV-50418" and
+  //  "I certify" "1 certify" on a fax in Times)
+  const khzOcrStrokeSerifI = (p, r) => {
+    const S = p.sizePx, fg = p.colors.fg.map(v => v * 255), bg = p.colors.bg.map(v => v * 255);
+    const inkAt = (x, y) => { if (x < 0 || y < 0 || x >= W || y >= H) return false; const i = (y * W + x) * 4; return Math.abs(D[i] - fg[0]) + Math.abs(D[i + 1] - fg[1]) + Math.abs(D[i + 2] - fg[2]) < Math.abs(D[i] - bg[0]) + Math.abs(D[i + 1] - bg[1]) + Math.abs(D[i + 2] - bg[2]); };
+    const h = r.f - r.t + 1; if (h < 8) return false;
+    const cnt = []; for (let x = r.x0; x < r.x1; x++) { let k = 0; for (let y = r.t; y <= r.f; y++) if (inkAt(x, y)) k++; cnt.push(k); }
+    const mx = Math.max(...cnt); if (mx < 0.6 * h) return false;
+    let s0 = cnt.indexOf(mx), s1 = s0; while (s0 > 0 && cnt[s0 - 1] >= 0.6 * mx) s0--; while (s1 < cnt.length - 1 && cnt[s1 + 1] >= 0.6 * mx) s1++;
+    const side = (ya, yb) => { let L = 0, R = 0; for (let y = ya; y <= yb; y++) { let l = s0, rr = s1; while (l > 0 && inkAt(r.x0 + l - 1, y)) l--; while (rr < cnt.length - 1 && inkAt(r.x0 + rr + 1, y)) rr++; L = Math.max(L, s0 - l); R = Math.max(R, rr - s1); } return [L, R]; };
+    const band = Math.max(2, Math.round(0.2 * h)), [tL, tR] = side(r.t, r.t + band), [fL, fR] = side(r.f - band, r.f);
+    const even = (a, b) => Math.min(a, b) >= Math.max(2, 0.03 * S) && Math.min(a, b) >= 0.5 * Math.max(a, b);
+    return even(tL, tR) && even(fL, fR);
+  };
   const markRuns = p => {
     const S = p.sizePx, fg = p.colors.fg.map(v => v * 255), bg = p.colors.bg.map(v => v * 255);
     const inkAt = (x, y) => { const i = (y * W + x) * 4; return Math.abs(D[i] - fg[0]) + Math.abs(D[i + 1] - fg[1]) + Math.abs(D[i + 2] - fg[2]) < Math.abs(D[i] - bg[0]) + Math.abs(D[i + 1] - bg[1]) + Math.abs(D[i + 2] - bg[2]); };
@@ -66776,7 +67321,7 @@ function khzOcrStrokes(placed, px, dict) {
       if (cap && len >= 1.25 * cap && below >= 0.12) want = '|';                     // (above the capitals and down below the line)
       else if (below > 0.1) return;                                                   // (something else hanging below: leave it)
       else if (cap && len < 0.85 * cap) return;                                      // (not a full stroke — a dot read as a 1: leave it)
-      else if (w >= 0.22 * S) want = '1';                                              // (a flag and a foot)
+      else if (w >= 0.22 * S) { if (khzOcrStrokeSerifI(p, r)) return; want = '1'; }   // (a flag and a foot; a serif I's top bar is even both sides)
       else if (w <= 0.14 * S && apart) { const da = Math.abs(len - asc), dc = Math.abs(len - cap), m = 0.25 * (asc - cap); want = da + m < dc ? 'l' : dc + m < da ? 'I' : null; }
       if (want && want !== c) { chars[i] = want; changed = true; }
     });
@@ -66792,7 +67337,7 @@ function khzOcrStrokes(placed, px, dict) {
 function khzOcrNumberDashes(placed, px) {
   const W = px.width, H = px.height, D = px.data;
   for (const p of placed) {
-    if (!p.pb || p.frame || !p.colors || !p.sizePx || !p.basePx || p.script || !/(^|\d)[-–−](?=\d)/.test(p.txt) || /\s/.test(p.txt)) continue;
+    if (!p.pb || p.frame || !p.colors || !p.sizePx || !p.basePx || p.script || !/(^|[\d(\[$])[-–−](?=\d)/.test(p.txt) || /\s/.test(p.txt)) continue;
     const chars = [...p.txt], S = p.sizePx, fg = p.colors.fg.map(v => v * 255), bg = p.colors.bg.map(v => v * 255);
     const inkAt = (x, y) => { const i = (y * W + x) * 4; return Math.abs(D[i] - fg[0]) + Math.abs(D[i + 1] - fg[1]) + Math.abs(D[i + 2] - fg[2]) < Math.abs(D[i] - bg[0]) + Math.abs(D[i + 1] - bg[1]) + Math.abs(D[i + 2] - bg[2]); };
     const x0 = Math.max(0, Math.floor(p.pb.x0)), x1 = Math.min(W, Math.ceil(p.pb.x1)), y0 = Math.max(0, Math.round(p.basePx - 1.0 * S)), y1 = Math.min(H, Math.round(p.basePx + 0.2 * S));
@@ -66805,7 +67350,8 @@ function khzOcrNumberDashes(placed, px) {
     chars.forEach((c, i) => {
       if (!/[-–−]/.test(c) || !/\d/.test(chars[i + 1] || '')) return;
       const L = runs[i].x1 - runs[i].x0, long = Math.abs(L - gn.w) < Math.abs(L - gh.w);
-      const want = !long ? '-' : i === 0 ? '−' : /\d/.test(chars[i - 1] || '') ? '–' : c;
+      // (2026.12: or after an opening bracket or $ — "(−29 °C": a minus sign there)
+      const want = !long ? '-' : i === 0 || /[(\[$]/.test(chars[i - 1]) ? '−' : /\d/.test(chars[i - 1] || '') ? '–' : c;
       if (want !== c) { chars[i] = want; changed = true; }
     });
     if (changed) { p.txt = chars.join(''); if (p.w) p.w = { ...p.w, text: p.txt }; }
@@ -66968,7 +67514,10 @@ function khzOcrLookalikes(placed, px) {
     if (!next) continue;
     // (the small o raised off the line: its foot well above the N's)
     const fit = khzOcrGlyphFit(px, p.pb, p.colors, p.family || 'sans', !!p.bold, p.sizePx, p.basePx, ['\u2116', 'N'], false, true);
-    const nu = fit.find(g => g.ch === '\u2116'); if (p.txt === 'No' && !(nu && nu.fit >= 0.6)) continue;
+    const nu = fit.find(g => g.ch === '\u2116'), nN = fit.find(g => g.ch === 'N');
+    // (2026.12: "No." too, by its print — the word's period is the abbreviation's, and both readers' "No." before
+    //  "INV-50418" on a fax came out №: a № there must fit clearly)
+    if (/^No/.test(p.txt) && !(nu && nu.fit >= (p.txt === 'No.' ? 0.75 : 0.6) && (p.txt !== 'No.' || !nN || nu.fit >= nN.fit))) continue;
     p.txt = '\u2116'; p.sym = true; if (p.w) p.w = { ...p.w, text: p.txt };
   }
 }
@@ -67154,7 +67703,8 @@ function khzOcrCase(placed, px) {
     const hOf = r => base - (r.top + y0);
     // the word's own small-letter and capital heights (letters that say which they are: no part above or below)
     const xs = [], caps = [];
-    chars.forEach((c, i) => { if (/[aemnru]/.test(c)) xs.push(hOf(runs[i])); else if (/[A-Z]/.test(c) && !AMB.test(c) || /[bdfhklt0-9]/.test(c)) caps.push(hOf(runs[i])); });
+    // (2026.12: not the t — it stands well short of the capitals and the tall letters: "to" measured against its t came out "tO")
+    chars.forEach((c, i) => { if (/[aemnru]/.test(c)) xs.push(hOf(runs[i])); else if (/[A-Z]/.test(c) && !AMB.test(c) || /[bdfhkl0-9]/.test(c)) caps.push(hOf(runs[i])); });
     const med = a => a.slice().sort((u, v) => u - v)[a.length >> 1];
     const xh = xs.length ? med(xs) : 0.5 * S, ch = caps.length ? med(caps) : 0.7 * S;
     const done = () => { if (changed) { p.txt = chars.join(''); if (p.w) p.w = { ...p.w, text: p.txt }; } };
@@ -67165,6 +67715,10 @@ function khzOcrCase(placed, px) {
       // guess, and its tall letters are ascenders, a little taller than capitals: a capital stands nearly as tall as them
       // — the W at 0.91 of the k — a small letter well under. Measured against the tall letters alone there)
       const h = hOf(runs[i]), up = xs.length ? h > xh + 0.8 * (ch - xh) : caps.length && h >= 0.85 * ch, low = xs.length ? h < xh + 0.3 * (ch - xh) : h < xh + 0.3 * (ch - xh);   // (0.8: a rough copy's specks on a small s took it most of the way up — "ThiS")
+      // (2026.12: a word's first letter in capitals, the rest small — "Composite" — is how words are written: lowered only where
+      //  the two heights stand well apart to tell it by. A fax's capital C measured as tall as its e, the two heights
+      //  only 0.13 of the size apart, and came out "composite")
+      if (!up && low && i === 0 && c === c.toUpperCase() && chars.slice(1).every(d => !/[A-Za-z]/.test(d) || d === d.toLowerCase()) && /[a-z]{2}/.test(p.txt) && (ch - xh < 0.2 * S || h > xh + 0.1 * (ch - xh))) return;
       const want = up ? c.toUpperCase() : low ? c.toLowerCase() : c;
       if (want !== c) { chars[i] = want; changed = true; }
     });
@@ -77082,7 +77636,7 @@ if (window.khzDesktop && khzDesktop.onTask) {
 //  • Where the thread can't be had (an older Mac web view without drawing in threads, or the thread's letters don't
 //    come out exactly as the window's), or it fails on a page, that page is finished off in the window as before.
 // ================================================================
-const KHZ_FINISH_SRC = {"fns":["escapeHtml","b64ToBytes","ocrWordSize","ocrWordsOf","khzTessRead","ocrSplitLines","khzOcrGray","khzOcrGrayPx","ocrDesktopRecognize","khzOcrFinishHere","khzOcrLineTilt","khzOcrMarksOf","khzOcrDotted","khzOcrTiltLines","khzOcrDict","khzOcrVote","khzOcrFuse","khzOcrSlashed","khzOcrPairs","khzOcrInkSplit","khzOcrWordSpace","khzOcrFontSpace","khzOcrFontGap","khzOcrLineEm","khzOcrTight","khzOcrAiSide","khzOcrLineSizes","khzOcrInkSize","khzOcrPlace","khzOcrInk","khzOcrMask","khzOcrDarkBands","khzOcrPaleMarks","khzOcrLoneMarks","khzOcrBareInk","khzOcrGroups","khzOcrTurned","khzOcrPictures","khzOcrPieces","khzOcrRunOnLines","khzOcrStampPieces","khzOcrRaised","khzOcrDropDoubles","khzOcrBackdrop","khzOcrPack","khzOcrGrow","khzOcrBoxMean","khzOcrPrintOff","khzOcrThinLines","khzOcrPrintMask","khzOcrUnderColours","khzOcrEraseReach","khzOcrEraseLeft","khzOcrErase","khzOcrColors","khzOcrPaperPicture","khzOcrJpeg","khzOcrStroke","khzOcrFaint","khzOcrBlurPx","khzOcrStrokeFloor","khzOcrBold","khzOcrSlant","khzOcrInkGrid","khzOcrMonoCheck","khzOcrDrawnWord","khzOcrFaceScore","khzOcrTypeface","khzOcrItalic","khzInkCore","khzOcrWebGray","khzOcrWebResize","khzOcrWebLocalMax","khzOcrWebBlur","khzOcrWebHist","khzOcrWebOtsu","khzOcrWebClean","khzOcrWebSpeckle","khzOcrWebMedian3","khzOcrFacesReady","khzOcrGlyphMask","khzOcrGlyphFit","khzOcrBoxMark","khzOcrRingMark","khzOcrBulletLeft","khzOcrHeadBullets","khzOcrFormBoxes","khzOcrRuleStroke","khzOcrTilted","khzOcrSymbols","khzOcrTmQuotes","khzOcrTimes","khzOcrInkWords","khzOcrUnoverlap","khzOcrDashedRules","khzOcrBigBullets","khzOcrSnapPieces","khzOcrLeaders","khzOcrScripts","khzOcrStops","khzOcrMissedStops","khzOcrQuotePairs","khzOcrDollar","khzOcrForeignStrokes","khzOcrLookalikes","khzOcrStrokes","khzOcrNumberDashes","khzOcrSupFigures","khzOcrInklessMarks","khzOcrFractions","khzOcrGrowBox","khzOcrCase","khzOcrCapsByHeight","khzOcrFrameEdges","khzOcrMidDots","khzOcrLoneYen","khzOcrPoolSize","khzOcrPoolSource","khzOcrPool","khzOcrPoolRun","khzOcrEraseAll","khzOcrPoolFits","khzOcrPoolFitCheck","khzOcrKeptPack","khzOcrInkMatch","khzOcrInkCols","khzOcrCornerInk","khzOcrInnerInk","khzOcrIconPic","khzOcrIconTrim","khzOcrCopyright","khzOcrJoinPieces","khzOcrIcons","khzOcrSpellFix","khzOcrPreErase","khzOcrFromDrawn","khzOcrPoolUse","khzFinishThreadMain"],"decls":"let TEXT_FONT = 'Helvetica, Arial, sans-serif';\nlet FAMILY_CSS = new Proxy({ calibri: \"Calibri, Carlito, Arial, sans-serif\", sans: TEXT_FONT, serif: \"'Times New Roman', Times, serif\", mono: \"'Courier New', Courier, monospace\" },\n  { get: (t, k) => k in t ? t[k] : (typeof k === 'string' && k.startsWith('f:') ? `\"${k.slice(2).replace(/\"/g, '')}\", ${/mono|courier|consol|code/i.test(k) ? 'monospace' : /serif|roman|times|garamond|georgia|book|cambria|century|minion|palatino|song|ming|mincho|myungjo/i.test(k) && !/sans/i.test(k) ? 'serif' : TEXT_FONT}` : undefined) });\nlet area;\nconst mn = s => escapeHtml(s).replace(/&amp;(\\w)/, '<u>$1</u>');\nconst ocrDesc = t => /[gjpqyφø()\\[\\]{}|@]/.test(t) ? 0.21 : /[,;]/.test(t) ? 0.12 : 0;\nlet ocrDeskInfo = null;\nlet khzOcrDictP = null;\nlet KHZ_OCR_FAMS = ['sans', 'serif', 'mono', 'calibri', 'narrow'];\nlet KHZ_OCR_KIDS = { serif: [], sans: [] };\nlet KHZ_OCR_KID_LEAD = { sans: 0.10, serif: 0.07, cross: 0.15 };\nlet KHZ_OCR_CAL_LEAD = 0.02;\nlet khzOcrDrawnCache = new Map();\nconst b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };\nlet KHZ_OCR_FACES = null;\nlet khzOcrFacesP = null;\nlet KHZ_SYM_LONE = ['\\u2713', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154', '\\u25cb', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25c6', '\\u25c7', '\\u25aa', '\\u2220', '\\u2030', '\\u2104', '\\u25cf', '\\u25a0', '\\u221a', '\\u2206', '\\u2190', '\\u2192', '\\u2191', '\\u2193', '\\u2194', '\\u21d2', '\\u2234', '\\u2205', '\\u2300', '\\u2116', '\\u2209', '\\u2208', '\\u221d', '\\u2248', '\\u2260', '\\u2261', '\\u221e', '\\u2211', '\\u03c0', '\\u222b', '\\u20ac', '\\u00a3', '\\u00a5', '\\u00a2', '²', '³', '¹', '½', '¼', '¾', '·', '•', '®', '©', '™', '×', '÷', '—', '–', '-', '°', '±', 'µ', 'Ω', 'φ', 'Φ', 'Ø', '%', '&', '@', '#', '*', '+', '=', '<', '>'];\nlet KHZ_SYM_RAISED = ['*', '\\u2020', '\\u2021', '\\u00b0', '\\u00b9', '\\u00b2', '\\u00b3', '\\u2122', '\\u00ae', '\\u00a9', '+', '#', '\\u00a7', '\\u2032', '\\u2033'];\nlet KHZ_SYM_PUNCT = ['.', ',', ':', ';', '\"', \"'\", '(', ')', '[', ']', '{', '}', '\\\\', '_', '~', '^', '\\u201c', '\\u201d', '\\u2018', '\\u2019'];\nlet KHZ_SYM_SAME = [['\"', '\\u201c', '\\u201d'], [\"'\", '\\u2018', '\\u2019']];\nlet KHZ_SYM_EXTRA = new Set(['\\u2717', '\\u2195', '\\u2196', '\\u2197', '\\u2198', '\\u2199', '\\u21d0', '\\u21d1', '\\u21d3', '\\u21d4', '\\u21ba', '\\u21bb', '\\u25a1', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4', '\\u25ce', '\\u25c9', '\\u25ef', '\\u25bd', '\\u2213', '\\u2295', '\\u2297', '\\u2229', '\\u222a', '\\u2202', '\\u2207', '\\u2245', '\\u22a5', '\\u2302', '\\u26a1', '\\u2460', '\\u2461', '\\u2462', '\\u2463', '\\u2464', '\\u2465', '\\u2466', '\\u2467', '\\u2468', '\\u2469', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154', '\\u25cb', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25c6', '\\u25c7', '\\u25aa', '\\u2220', '\\u2030', '\\u2104', '\\u25cf', '\\u25a0', '\\u221a', '\\u2206', '\\u2190', '\\u2192', '\\u2191', '\\u2193', '\\u2194', '\\u21d2', '\\u2234', '\\u2205', '\\u2300', '\\u2116', '\\u2209', '\\u2208', '\\u221d', '\\u2248', '\\u2260', '\\u2261', '\\u221e', '\\u2211', '\\u03c0', '\\u222b', '\\u20ac', '\\u00a3', '\\u00a5', '\\u00a2', '\\u2103', '\\u2109']);\nlet KHZ_SYM_SHAPES = new Set(['\\u2610', '\\u2611', '\\u2612', '\\u25cb', '\\u25cf', '\\u25ce', '\\u25c9', '\\u25a1', '\\u25a0', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25bd', '\\u25c6', '\\u25c7', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4', '\\u2713', '\\u2717', '\\u2460', '\\u2461', '\\u2462', '\\u2463', '\\u2464', '\\u2465', '\\u2466', '\\u2467', '\\u2468', '\\u2469']);\nlet KHZ_SYM_RARE = ['\\u2200', '\\u2201', '\\u2203', '\\u2204', '\\u220a', '\\u220b', '\\u220c', '\\u220d', '\\u220e', '\\u220f', '\\u2210', '\\u2214', '\\u221b', '\\u221c', '\\u221f', '\\u2224', '\\u2225', '\\u2226', '\\u2227', '\\u2228', '\\u222c', '\\u222d', '\\u222e', '\\u222f', '\\u2230', '\\u2231', '\\u2232', '\\u2233', '\\u2235', '\\u2237', '\\u2238', '\\u2239', '\\u223a', '\\u223b', '\\u223e', '\\u223f', '\\u2241', '\\u2242', '\\u2243', '\\u2244', '\\u2246', '\\u2247', '\\u2249', '\\u224a', '\\u224c', '\\u2252', '\\u2253', '\\u2254', '\\u2255', '\\u2256', '\\u2257', '\\u2258', '\\u2259', '\\u225a', '\\u225b', '\\u225c', '\\u225d', '\\u225e', '\\u225f', '\\u2262', '\\u2263', '\\u2266', '\\u2267', '\\u2268', '\\u2269', '\\u226a', '\\u226b', '\\u226c', '\\u226d', '\\u226e', '\\u226f', '\\u2270', '\\u2271', '\\u2272', '\\u2273', '\\u2274', '\\u2275', '\\u2276', '\\u2277', '\\u2278', '\\u2279', '\\u227a', '\\u227b', '\\u227c', '\\u227d', '\\u227e', '\\u22bf', '\\u22cf', '\\u22ce', '\\u22d5', '\\u22eb', '\\u22ec', '\\u22ed', '\\u22ea', '\\u22e9', '\\u22e8', '\\u22e7', '\\u22e6', '\\u22e5', '\\u22e4', '\\u22e3', '\\u22e2', '\\u2282', '\\u2283', '\\u2284', '\\u2285', '\\u2286', '\\u2287', '\\u2288', '\\u2289', '\\u228a', '\\u228b', '\\u228c', '\\u228d', '\\u228e', '\\u228f', '\\u2290', '\\u2291', '\\u2292', '\\u2293', '\\u2294', '\\u2296', '\\u2298', '\\u2299', '\\u229a', '\\u229b', '\\u229c', '\\u229d', '\\u229e', '\\u229f', '\\u2301', '\\u2303', '\\u2304', '\\u2305', '\\u2306', '\\u2307', '\\u2308', '\\u2309', '\\u230a', '\\u230b', '\\u230c', '\\u230d', '\\u230e', '\\u230f', '\\u2310', '\\u2311', '\\u2318', '\\u2319', '\\u231c', '\\u231d', '\\u231e', '\\u231f', '\\u2324', '\\u2325', '\\u2326', '\\u2327', '\\u2328', '\\u27e8', '\\u27e9', '\\u232b', '\\u2221', '\\u29ce', '\\u29cf', '\\u29d0', '\\u29d1', '\\u29d2', '\\u29d3', '\\u29d4', '\\u29d5', '\\u219a', '\\u219b', '\\u219c', '\\u219d', '\\u219e', '\\u219f', '\\u21a0', '\\u21a1', '\\u21a2', '\\u21a3', '\\u21a4', '\\u21a5', '\\u21a6', '\\u21a7', '\\u21a8', '\\u21a9', '\\u21aa', '\\u21ab', '\\u21ac', '\\u21ad', '\\u21ae', '\\u21af', '\\u21b0', '\\u21b1', '\\u21b2', '\\u21b3', '\\u21b4', '\\u21b5', '\\u21b6', '\\u21b7', '\\u21b8', '\\u21b9', '\\u21bc', '\\u21bd', '\\u21be', '\\u21bf', '\\u21c0', '\\u21c1', '\\u21c2', '\\u21c3', '\\u21c4', '\\u21c5', '\\u21c6', '\\u21c7', '\\u21c8', '\\u21c9', '\\u21ca', '\\u21cb', '\\u21cc', '\\u21cd', '\\u21ce', '\\u21cf', '\\u21d5', '\\u21d6', '\\u21d7', '\\u21d8', '\\u21d9', '\\u21da', '\\u21db', '\\u21dc', '\\u21dd', '\\u21de', '\\u21df', '\\u21e0', '\\u21e1', '\\u21e2', '\\u21e3', '\\u21e4', '\\u21e5', '\\u21e6', '\\u21e7', '\\u21e8', '\\u21e9', '\\u21ea', '\\u21eb', '\\u21ec', '\\u21ed', '\\u21ee', '\\u21ef', '\\u21f0', '\\u21f1', '\\u21f2', '\\u21f3', '\\u21f4', '\\u21f5', '\\u21f6', '\\u21f7', '\\u21f8', '\\u21f9', '\\u21fa', '\\u21fb', '\\u21fc', '\\u21fd', '\\u21fe', '\\u21ff', '\\u2794', '\\u2798', '\\u2799', '\\u279a', '\\u279b', '\\u279c', '\\u279d', '\\u279e', '\\u279f', '\\u27a0', '\\u27a1', '\\u27a2', '\\u27a3', '\\u27a4', '\\u27a5', '\\u27a6', '\\u27a7', '\\u27a8', '\\u27a9', '\\u27b2', '\\u27b3', '\\u27b4', '\\u27b5', '\\u27b6', '\\u27b7', '\\u27b8', '\\u27b9', '\\u27ba', '\\u27bb', '\\u27bc', '\\u27bd', '\\u27be', '\\u25a2', '\\u25a3', '\\u25a4', '\\u25a5', '\\u25a6', '\\u25a7', '\\u25a8', '\\u25a9', '\\u25ab', '\\u25ac', '\\u25ad', '\\u25ae', '\\u25af', '\\u25b0', '\\u25b1', '\\u25b4', '\\u25b5', '\\u25b7', '\\u25b8', '\\u25b9', '\\u25bb', '\\u25be', '\\u25bf', '\\u25c1', '\\u25c2', '\\u25c3', '\\u25c5', '\\u25c8', '\\u25ca', '\\u25cc', '\\u25cd', '\\u25d0', '\\u25d1', '\\u25d2', '\\u25d3', '\\u25d4', '\\u25d5', '\\u25d6', '\\u25d7', '\\u25d8', '\\u25d9', '\\u25da', '\\u25db', '\\u25dc', '\\u25dd', '\\u25de', '\\u25df', '\\u25e0', '\\u25e1', '\\u25e2', '\\u25e3', '\\u25e4', '\\u25e5', '\\u25e7', '\\u25e8', '\\u25e9', '\\u25ea', '\\u25eb', '\\u25ec', '\\u25ed', '\\u25ee', '\\u2609', '\\u263f', '\\u2640', '\\u2641', '\\u2642', '\\u2643', '\\u2644', '\\u2645', '\\u2646', '\\u2647'];\nlet KHZ_SYM_SMALL = new Set(['.', ',', '\\u00b7', '\\u2022', '\\u25cf', '\\u25aa', '-', '\\u2013', '\\u2014', '_', '~', \"'\", '\"', '`', '^', '\\u00b0', '\\u00af', '=', ':', ';', '\\u2018', '\\u2019', '\\u201c', '\\u201d', '*', '+', '\\u2212', '\\u00a8', '\\u02d9', '\\u00b4', '\\u2219', '\\u00b8', '\\u02dc', '\\u2026']);\nlet KHZ_SYM_SOLID = new Set(['\\u25cf', '\\u25a0', '\\u25b2', '\\u25bc', '\\u25c6', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4']);\nlet KHZ_SYM_CANDS = ['\\u2713', '\\u2717', '\\u2195', '\\u2196', '\\u2197', '\\u2198', '\\u2199', '\\u21d0', '\\u21d1', '\\u21d3', '\\u21d4', '\\u21ba', '\\u21bb', '\\u25a1', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4', '\\u25ce', '\\u25c9', '\\u25bd', '\\u2213', '\\u2295', '\\u2297', '\\u2229', '\\u222a', '\\u2202', '\\u2207', '\\u2245', '\\u22a5', '\\u2302', '\\u26a1', '\\u2460', '\\u2461', '\\u2462', '\\u2463', '\\u2464', '\\u2465', '\\u2466', '\\u2467', '\\u2468', '\\u2469', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154', '\\u25cb', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25c6', '\\u25c7', '\\u25aa', '\\u2220', '\\u2030', '\\u2104', '\\u25cf', '\\u25a0', '\\u221a', '\\u2206', '\\u2190', '\\u2192', '\\u2191', '\\u2193', '\\u2194', '\\u21d2', '\\u2234', '\\u2205', '\\u2300', '\\u2116', '\\u2209', '\\u2208', '\\u221d', '\\u2248', '\\u2260', '\\u2261', '\\u221e', '\\u2211', '\\u03c0', '\\u222b', '\\u20ac', '\\u00a3', '\\u00a5', '\\u00a2', '\\u2103', '\\u2109', '²', '³', '¹', '½', '¼', '¾', '·', '•', '®', '©', '™', '×', '÷', '—', '–', '-', '°', '±', '≥', '≤', 'µ', 'Ω', 'φ', 'Φ', 'Ø', '%', '&', '@', '#', '*', '+', '=', '<', '>', '/', '?', '!', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '\\u25ef'];\nlet khzOcrGlyphCache = new Map();\nlet KHZ_FIT_SHIFTS = (() => { const a = []; for (let sy = -2; sy <= 2; sy++) for (let sx = -2; sx <= 2; sx++) a.push([sx, sy]); return a.sort((p, q) => Math.abs(p[0]) + Math.abs(p[1]) - Math.abs(q[0]) - Math.abs(q[1])); })();\nlet KHZ_LOOKALIKE = { A: ['\\u2206'], v: ['\\u221a', '\\u2713'], V: ['\\u221a', '\\u2207', '\\u2713'], '=': ['\\u2261', '\\u21d2', '\\u2248'], '@': ['\\u25c6'], '\\u00d8': ['\\u2205', '\\u2300'], '\\u00a9': ['\\u2205'], '\\u03b1': ['\\u221d', '\\u2300'], '\\u00ab': ['\\u221d'] };\nlet KHZ_FRACTIONS = ['\\u00bc', '\\u00bd', '\\u00be', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154'];\nlet KHZ_POOL_MAX = 0;\nlet KHZ_POOL_BG = 0;\nlet KHZ_POOL_FNS = ['khzInkCore', 'khzOcrColors', 'khzOcrStroke', 'khzOcrSlant', 'khzOcrInkGrid', 'khzOcrDrawnWord', 'khzOcrFaceScore', 'khzOcrTilted', 'khzOcrGlyphMask', 'khzOcrGlyphFit', 'khzOcrEraseReach', 'khzOcrErase', 'khzOcrBackdrop', 'khzOcrPack', 'khzOcrBoxMean', 'khzOcrPrintOff', 'khzOcrThinLines', 'khzOcrPrintMask', 'khzOcrUnderColours', 'khzOcrGrow'];\nconst KHZ_POOL_CONSTS = () => ({ arrays: { KHZ_FIT_SHIFTS, KHZ_SYM_RARE }, sets: { KHZ_SYM_EXTRA, KHZ_SYM_SMALL, KHZ_SYM_SHAPES, KHZ_SYM_SOLID } });\nlet khzOcrPoolP = null;\nlet KHZ_FORM_MARKS = new Set(['☐', '☑', '☒', '□', '○', '●', '◉', '◎', '✓', '✔', '✗', '✘', '×', '•', '·', '-', '–', '—', '*', '#', '%', '&', '@', '$', '/', '\\\\', ':', ';', ',', '.', '(', ')', '[', ']', '\"', \"'\", '?', '!', '+', '=', '<', '>', '°', '±', '∅', 'Ø', '⌀', 'Φ', 'φ', 'µ', 'Ω', '→', '←', '↑', '↓']);","big":["KHZ_OCR_FACES"],"vals":["TEXT_FONT","ocrDeskInfo","KHZ_OCR_FAMS","KHZ_OCR_KIDS","KHZ_OCR_KID_LEAD","KHZ_OCR_SCRIPT_TOP","KHZ_OCR_CAL_LEAD","KHZ_OCR_FACES","KHZ_SYM_LONE","KHZ_SYM_RAISED","KHZ_SYM_PUNCT","KHZ_SYM_SAME","KHZ_SYM_EXTRA","KHZ_SYM_SHAPES","KHZ_SYM_RARE","KHZ_SYM_SMALL","KHZ_SYM_SOLID","KHZ_SYM_CANDS","KHZ_FIT_SHIFTS","KHZ_LOOKALIKE","KHZ_FRACTIONS","KHZ_SUPS","KHZ_POOL_FNS","KHZ_POOL_MAX","KHZ_POOL_BG","KHZ_FORM_MARKS"],"live":["ocrDeskInfo","KHZ_POOL_BG"]};   // (filled in by the build: tools/finish-src.js)
+const KHZ_FINISH_SRC = {"fns":["escapeHtml","khzOcrNumConv","khzOcrNumOk","b64ToBytes","ocrWordSize","ocrWordsOf","khzTessRead","ocrSplitLines","khzOcrGray","khzOcrGrayPx","ocrDesktopRecognize","khzOcrFinishHere","khzOcrLineTilt","khzOcrMarksOf","khzOcrDotted","khzOcrTiltLines","khzOcrDict","khzOcrVote","khzOcrFuse","khzOcrSlashed","khzOcrPairs","khzOcrInkSplit","khzOcrWordSpace","khzOcrFontSpace","khzOcrFontGap","khzOcrLineEm","khzOcrTight","khzOcrAiSide","khzOcrLineSizes","khzOcrInkSize","khzOcrPlace","khzOcrInk","khzOcrMask","khzOcrDarkBands","khzOcrPaleMarks","khzOcrLoneMarks","khzOcrBareInk","khzOcrGroups","khzOcrTurned","khzOcrPictures","khzOcrPieces","khzOcrRunOnLines","khzOcrStampPieces","khzOcrRaised","khzOcrDropDoubles","khzOcrBackdrop","khzOcrPack","khzOcrGrow","khzOcrBoxMean","khzOcrPrintOff","khzOcrThinLines","khzOcrPrintMask","khzOcrUnderColours","khzOcrEraseReach","khzOcrEraseLeft","khzOcrErase","khzOcrColors","khzOcrPaperPicture","khzOcrJpeg","khzOcrStroke","khzOcrFaint","khzOcrBlurPx","khzOcrStrokeFloor","khzOcrBold","khzOcrSlant","khzOcrInkGrid","khzOcrMonoCheck","khzOcrDrawnWord","khzOcrFaceScore","khzOcrTypeface","khzOcrItalic","khzInkCore","khzOcrWebGray","khzOcrWebResize","khzOcrWebLocalMax","khzOcrWebBlur","khzOcrWebHist","khzOcrWebOtsu","khzOcrWebClean","khzOcrWebSpeckle","khzOcrWebMedian3","khzOcrFacesReady","khzOcrGlyphMask","khzOcrGlyphFit","khzOcrBoxMark","khzOcrRingMark","khzOcrBulletLeft","khzOcrHeadBullets","khzOcrFormBoxes","khzOcrRuleStroke","khzOcrTilted","khzOcrSymbols","khzOcrTmQuotes","khzOcrTimes","khzOcrInkWords","khzOcrUnoverlap","khzOcrDashedRules","khzOcrBigBullets","khzOcrSnapPieces","khzOcrLeaders","khzOcrScripts","khzOcrStops","khzOcrMissedStops","khzOcrQuotePairs","khzOcrDollar","khzOcrForeignStrokes","khzOcrLookalikes","khzOcrStrokes","khzOcrNumberDashes","khzOcrSupFigures","khzOcrInklessMarks","khzOcrFractions","khzOcrGrowBox","khzOcrCase","khzOcrCapsByHeight","khzOcrFrameEdges","khzOcrMidDots","khzOcrLoneYen","khzOcrPoolSize","khzOcrPoolSource","khzOcrPool","khzOcrPoolRun","khzOcrEraseAll","khzOcrPoolFits","khzOcrPoolFitCheck","khzOcrKeptPack","khzOcrInkMatch","khzOcrInkCols","khzOcrCornerInk","khzOcrInnerInk","khzOcrIconPic","khzOcrIconTrim","khzOcrCopyright","khzOcrJoinPieces","khzOcrIcons","khzOcrSpellFix","khzOcrPreErase","khzOcrFromDrawn","khzOcrPoolUse","khzFinishThreadMain"],"decls":"let TEXT_FONT = 'Helvetica, Arial, sans-serif';\nlet FAMILY_CSS = new Proxy({ calibri: \"Calibri, Carlito, Arial, sans-serif\", sans: TEXT_FONT, serif: \"'Times New Roman', Times, serif\", mono: \"'Courier New', Courier, monospace\" },\n  { get: (t, k) => k in t ? t[k] : (typeof k === 'string' && k.startsWith('f:') ? `\"${k.slice(2).replace(/\"/g, '')}\", ${/mono|courier|consol|code/i.test(k) ? 'monospace' : /serif|roman|times|garamond|georgia|book|cambria|century|minion|palatino|song|ming|mincho|myungjo/i.test(k) && !/sans/i.test(k) ? 'serif' : TEXT_FONT}` : undefined) });\nlet area;\nconst mn = s => escapeHtml(s).replace(/&amp;(\\w)/, '<u>$1</u>');\nconst ocrDesc = t => /[gjpqyφø()\\[\\]{}|@]/.test(t) ? 0.21 : /[,;]/.test(t) ? 0.12 : 0;\nlet ocrDeskInfo = null;\nlet khzOcrDictP = null;\nlet KHZ_OCR_FAMS = ['sans', 'serif', 'mono', 'calibri', 'narrow'];\nlet KHZ_OCR_KIDS = { serif: [], sans: [] };\nlet KHZ_OCR_KID_LEAD = { sans: 0.10, serif: 0.07, cross: 0.15 };\nlet KHZ_OCR_CAL_LEAD = 0.02;\nlet khzOcrDrawnCache = new Map();\nconst b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };\nlet KHZ_OCR_FACES = null;\nlet khzOcrFacesP = null;\nlet KHZ_SYM_LONE = ['\\u2713', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154', '\\u25cb', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25c6', '\\u25c7', '\\u25aa', '\\u2220', '\\u2030', '\\u2104', '\\u25cf', '\\u25a0', '\\u221a', '\\u2206', '\\u2190', '\\u2192', '\\u2191', '\\u2193', '\\u2194', '\\u21d2', '\\u2234', '\\u2205', '\\u2300', '\\u2116', '\\u2209', '\\u2208', '\\u221d', '\\u2248', '\\u2260', '\\u2261', '\\u221e', '\\u2211', '\\u03c0', '\\u222b', '\\u20ac', '\\u00a3', '\\u00a5', '\\u00a2', '²', '³', '¹', '½', '¼', '¾', '·', '•', '®', '©', '™', '×', '÷', '—', '–', '-', '°', '±', 'µ', 'Ω', 'φ', 'Φ', 'Ø', '%', '&', '@', '#', '*', '+', '=', '<', '>'];\nlet KHZ_SYM_RAISED = ['*', '\\u2020', '\\u2021', '\\u00b0', '\\u00b9', '\\u00b2', '\\u00b3', '\\u2122', '\\u00ae', '\\u00a9', '+', '#', '\\u00a7', '\\u2032', '\\u2033'];\nlet KHZ_SYM_PUNCT = ['.', ',', ':', ';', '\"', \"'\", '(', ')', '[', ']', '{', '}', '\\\\', '_', '~', '^', '\\u201c', '\\u201d', '\\u2018', '\\u2019'];\nlet KHZ_SYM_SAME = [['\"', '\\u201c', '\\u201d'], [\"'\", '\\u2018', '\\u2019']];\nlet KHZ_SYM_EXTRA = new Set(['\\u2717', '\\u2195', '\\u2196', '\\u2197', '\\u2198', '\\u2199', '\\u21d0', '\\u21d1', '\\u21d3', '\\u21d4', '\\u21ba', '\\u21bb', '\\u25a1', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4', '\\u25ce', '\\u25c9', '\\u25ef', '\\u25bd', '\\u2213', '\\u2295', '\\u2297', '\\u2229', '\\u222a', '\\u2202', '\\u2207', '\\u2245', '\\u22a5', '\\u2302', '\\u26a1', '\\u2460', '\\u2461', '\\u2462', '\\u2463', '\\u2464', '\\u2465', '\\u2466', '\\u2467', '\\u2468', '\\u2469', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154', '\\u25cb', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25c6', '\\u25c7', '\\u25aa', '\\u2220', '\\u2030', '\\u2104', '\\u25cf', '\\u25a0', '\\u221a', '\\u2206', '\\u2190', '\\u2192', '\\u2191', '\\u2193', '\\u2194', '\\u21d2', '\\u2234', '\\u2205', '\\u2300', '\\u2116', '\\u2209', '\\u2208', '\\u221d', '\\u2248', '\\u2260', '\\u2261', '\\u221e', '\\u2211', '\\u03c0', '\\u222b', '\\u20ac', '\\u00a3', '\\u00a5', '\\u00a2', '\\u2103', '\\u2109']);\nlet KHZ_SYM_SHAPES = new Set(['\\u2610', '\\u2611', '\\u2612', '\\u25cb', '\\u25cf', '\\u25ce', '\\u25c9', '\\u25a1', '\\u25a0', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25bd', '\\u25c6', '\\u25c7', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4', '\\u2713', '\\u2717', '\\u2460', '\\u2461', '\\u2462', '\\u2463', '\\u2464', '\\u2465', '\\u2466', '\\u2467', '\\u2468', '\\u2469']);\nlet KHZ_SYM_RARE = ['\\u2200', '\\u2201', '\\u2203', '\\u2204', '\\u220a', '\\u220b', '\\u220c', '\\u220d', '\\u220e', '\\u220f', '\\u2210', '\\u2214', '\\u221b', '\\u221c', '\\u221f', '\\u2224', '\\u2225', '\\u2226', '\\u2227', '\\u2228', '\\u222c', '\\u222d', '\\u222e', '\\u222f', '\\u2230', '\\u2231', '\\u2232', '\\u2233', '\\u2235', '\\u2237', '\\u2238', '\\u2239', '\\u223a', '\\u223b', '\\u223e', '\\u223f', '\\u2241', '\\u2242', '\\u2243', '\\u2244', '\\u2246', '\\u2247', '\\u2249', '\\u224a', '\\u224c', '\\u2252', '\\u2253', '\\u2254', '\\u2255', '\\u2256', '\\u2257', '\\u2258', '\\u2259', '\\u225a', '\\u225b', '\\u225c', '\\u225d', '\\u225e', '\\u225f', '\\u2262', '\\u2263', '\\u2266', '\\u2267', '\\u2268', '\\u2269', '\\u226a', '\\u226b', '\\u226c', '\\u226d', '\\u226e', '\\u226f', '\\u2270', '\\u2271', '\\u2272', '\\u2273', '\\u2274', '\\u2275', '\\u2276', '\\u2277', '\\u2278', '\\u2279', '\\u227a', '\\u227b', '\\u227c', '\\u227d', '\\u227e', '\\u22bf', '\\u22cf', '\\u22ce', '\\u22d5', '\\u22eb', '\\u22ec', '\\u22ed', '\\u22ea', '\\u22e9', '\\u22e8', '\\u22e7', '\\u22e6', '\\u22e5', '\\u22e4', '\\u22e3', '\\u22e2', '\\u2282', '\\u2283', '\\u2284', '\\u2285', '\\u2286', '\\u2287', '\\u2288', '\\u2289', '\\u228a', '\\u228b', '\\u228c', '\\u228d', '\\u228e', '\\u228f', '\\u2290', '\\u2291', '\\u2292', '\\u2293', '\\u2294', '\\u2296', '\\u2298', '\\u2299', '\\u229a', '\\u229b', '\\u229c', '\\u229d', '\\u229e', '\\u229f', '\\u2301', '\\u2303', '\\u2304', '\\u2305', '\\u2306', '\\u2307', '\\u2308', '\\u2309', '\\u230a', '\\u230b', '\\u230c', '\\u230d', '\\u230e', '\\u230f', '\\u2310', '\\u2311', '\\u2318', '\\u2319', '\\u231c', '\\u231d', '\\u231e', '\\u231f', '\\u2324', '\\u2325', '\\u2326', '\\u2327', '\\u2328', '\\u27e8', '\\u27e9', '\\u232b', '\\u2221', '\\u29ce', '\\u29cf', '\\u29d0', '\\u29d1', '\\u29d2', '\\u29d3', '\\u29d4', '\\u29d5', '\\u219a', '\\u219b', '\\u219c', '\\u219d', '\\u219e', '\\u219f', '\\u21a0', '\\u21a1', '\\u21a2', '\\u21a3', '\\u21a4', '\\u21a5', '\\u21a6', '\\u21a7', '\\u21a8', '\\u21a9', '\\u21aa', '\\u21ab', '\\u21ac', '\\u21ad', '\\u21ae', '\\u21af', '\\u21b0', '\\u21b1', '\\u21b2', '\\u21b3', '\\u21b4', '\\u21b5', '\\u21b6', '\\u21b7', '\\u21b8', '\\u21b9', '\\u21bc', '\\u21bd', '\\u21be', '\\u21bf', '\\u21c0', '\\u21c1', '\\u21c2', '\\u21c3', '\\u21c4', '\\u21c5', '\\u21c6', '\\u21c7', '\\u21c8', '\\u21c9', '\\u21ca', '\\u21cb', '\\u21cc', '\\u21cd', '\\u21ce', '\\u21cf', '\\u21d5', '\\u21d6', '\\u21d7', '\\u21d8', '\\u21d9', '\\u21da', '\\u21db', '\\u21dc', '\\u21dd', '\\u21de', '\\u21df', '\\u21e0', '\\u21e1', '\\u21e2', '\\u21e3', '\\u21e4', '\\u21e5', '\\u21e6', '\\u21e7', '\\u21e8', '\\u21e9', '\\u21ea', '\\u21eb', '\\u21ec', '\\u21ed', '\\u21ee', '\\u21ef', '\\u21f0', '\\u21f1', '\\u21f2', '\\u21f3', '\\u21f4', '\\u21f5', '\\u21f6', '\\u21f7', '\\u21f8', '\\u21f9', '\\u21fa', '\\u21fb', '\\u21fc', '\\u21fd', '\\u21fe', '\\u21ff', '\\u2794', '\\u2798', '\\u2799', '\\u279a', '\\u279b', '\\u279c', '\\u279d', '\\u279e', '\\u279f', '\\u27a0', '\\u27a1', '\\u27a2', '\\u27a3', '\\u27a4', '\\u27a5', '\\u27a6', '\\u27a7', '\\u27a8', '\\u27a9', '\\u27b2', '\\u27b3', '\\u27b4', '\\u27b5', '\\u27b6', '\\u27b7', '\\u27b8', '\\u27b9', '\\u27ba', '\\u27bb', '\\u27bc', '\\u27bd', '\\u27be', '\\u25a2', '\\u25a3', '\\u25a4', '\\u25a5', '\\u25a6', '\\u25a7', '\\u25a8', '\\u25a9', '\\u25ab', '\\u25ac', '\\u25ad', '\\u25ae', '\\u25af', '\\u25b0', '\\u25b1', '\\u25b4', '\\u25b5', '\\u25b7', '\\u25b8', '\\u25b9', '\\u25bb', '\\u25be', '\\u25bf', '\\u25c1', '\\u25c2', '\\u25c3', '\\u25c5', '\\u25c8', '\\u25ca', '\\u25cc', '\\u25cd', '\\u25d0', '\\u25d1', '\\u25d2', '\\u25d3', '\\u25d4', '\\u25d5', '\\u25d6', '\\u25d7', '\\u25d8', '\\u25d9', '\\u25da', '\\u25db', '\\u25dc', '\\u25dd', '\\u25de', '\\u25df', '\\u25e0', '\\u25e1', '\\u25e2', '\\u25e3', '\\u25e4', '\\u25e5', '\\u25e7', '\\u25e8', '\\u25e9', '\\u25ea', '\\u25eb', '\\u25ec', '\\u25ed', '\\u25ee', '\\u2609', '\\u263f', '\\u2640', '\\u2641', '\\u2642', '\\u2643', '\\u2644', '\\u2645', '\\u2646', '\\u2647'];\nlet KHZ_SYM_SMALL = new Set(['.', ',', '\\u00b7', '\\u2022', '\\u25cf', '\\u25aa', '-', '\\u2013', '\\u2014', '_', '~', \"'\", '\"', '`', '^', '\\u00b0', '\\u00af', '=', ':', ';', '\\u2018', '\\u2019', '\\u201c', '\\u201d', '*', '+', '\\u2212', '\\u00a8', '\\u02d9', '\\u00b4', '\\u2219', '\\u00b8', '\\u02dc', '\\u2026']);\nlet KHZ_SYM_SOLID = new Set(['\\u25cf', '\\u25a0', '\\u25b2', '\\u25bc', '\\u25c6', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4']);\nlet KHZ_SYM_CANDS = ['\\u2713', '\\u2717', '\\u2195', '\\u2196', '\\u2197', '\\u2198', '\\u2199', '\\u21d0', '\\u21d1', '\\u21d3', '\\u21d4', '\\u21ba', '\\u21bb', '\\u25a1', '\\u25b6', '\\u25c0', '\\u25ba', '\\u25c4', '\\u25ce', '\\u25c9', '\\u25bd', '\\u2213', '\\u2295', '\\u2297', '\\u2229', '\\u222a', '\\u2202', '\\u2207', '\\u2245', '\\u22a5', '\\u2302', '\\u26a1', '\\u2460', '\\u2461', '\\u2462', '\\u2463', '\\u2464', '\\u2465', '\\u2466', '\\u2467', '\\u2468', '\\u2469', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154', '\\u25cb', '\\u25b2', '\\u25bc', '\\u25b3', '\\u25c6', '\\u25c7', '\\u25aa', '\\u2220', '\\u2030', '\\u2104', '\\u25cf', '\\u25a0', '\\u221a', '\\u2206', '\\u2190', '\\u2192', '\\u2191', '\\u2193', '\\u2194', '\\u21d2', '\\u2234', '\\u2205', '\\u2300', '\\u2116', '\\u2209', '\\u2208', '\\u221d', '\\u2248', '\\u2260', '\\u2261', '\\u221e', '\\u2211', '\\u03c0', '\\u222b', '\\u20ac', '\\u00a3', '\\u00a5', '\\u00a2', '\\u2103', '\\u2109', '²', '³', '¹', '½', '¼', '¾', '·', '•', '®', '©', '™', '×', '÷', '—', '–', '-', '°', '±', '≥', '≤', 'µ', 'Ω', 'φ', 'Φ', 'Ø', '%', '&', '@', '#', '*', '+', '=', '<', '>', '/', '?', '!', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '\\u25ef'];\nlet khzOcrGlyphCache = new Map();\nlet KHZ_FIT_SHIFTS = (() => { const a = []; for (let sy = -2; sy <= 2; sy++) for (let sx = -2; sx <= 2; sx++) a.push([sx, sy]); return a.sort((p, q) => Math.abs(p[0]) + Math.abs(p[1]) - Math.abs(q[0]) - Math.abs(q[1])); })();\nlet KHZ_LOOKALIKE = { A: ['\\u2206'], v: ['\\u221a', '\\u2713'], V: ['\\u221a', '\\u2207', '\\u2713'], '=': ['\\u2261', '\\u21d2', '\\u2248'], '@': ['\\u25c6'], '\\u00d8': ['\\u2205', '\\u2300'], '\\u00a9': ['\\u2205'], '\\u03b1': ['\\u221d', '\\u2300'], '\\u00ab': ['\\u221d'] };\nlet KHZ_FRACTIONS = ['\\u00bc', '\\u00bd', '\\u00be', '\\u215b', '\\u215c', '\\u215d', '\\u215e', '\\u2153', '\\u2154'];\nlet KHZ_POOL_MAX = 0;\nlet KHZ_POOL_BG = 0;\nlet KHZ_POOL_FNS = ['khzInkCore', 'khzOcrColors', 'khzOcrStroke', 'khzOcrSlant', 'khzOcrInkGrid', 'khzOcrDrawnWord', 'khzOcrFaceScore', 'khzOcrTilted', 'khzOcrGlyphMask', 'khzOcrGlyphFit', 'khzOcrEraseReach', 'khzOcrErase', 'khzOcrBackdrop', 'khzOcrPack', 'khzOcrBoxMean', 'khzOcrPrintOff', 'khzOcrThinLines', 'khzOcrPrintMask', 'khzOcrUnderColours', 'khzOcrGrow'];\nconst KHZ_POOL_CONSTS = () => ({ arrays: { KHZ_FIT_SHIFTS, KHZ_SYM_RARE }, sets: { KHZ_SYM_EXTRA, KHZ_SYM_SMALL, KHZ_SYM_SHAPES, KHZ_SYM_SOLID } });\nlet khzOcrPoolP = null;\nlet KHZ_FORM_MARKS = new Set(['☐', '☑', '☒', '□', '○', '●', '◉', '◎', '✓', '✔', '✗', '✘', '×', '•', '·', '-', '–', '—', '*', '#', '%', '&', '@', '$', '/', '\\\\', ':', ';', ',', '.', '(', ')', '[', ']', '\"', \"'\", '?', '!', '+', '=', '<', '>', '°', '±', '∅', 'Ø', '⌀', 'Φ', 'φ', 'µ', 'Ω', '→', '←', '↑', '↓']);","big":["KHZ_OCR_FACES"],"vals":["TEXT_FONT","ocrDeskInfo","KHZ_OCR_FAMS","KHZ_OCR_KIDS","KHZ_OCR_KID_LEAD","KHZ_OCR_SCRIPT_TOP","KHZ_OCR_CAL_LEAD","KHZ_OCR_FACES","KHZ_SYM_LONE","KHZ_SYM_RAISED","KHZ_SYM_PUNCT","KHZ_SYM_SAME","KHZ_SYM_EXTRA","KHZ_SYM_SHAPES","KHZ_SYM_RARE","KHZ_SYM_SMALL","KHZ_SYM_SOLID","KHZ_SYM_CANDS","KHZ_FIT_SHIFTS","KHZ_LOOKALIKE","KHZ_FRACTIONS","KHZ_SUPS","KHZ_POOL_FNS","KHZ_POOL_MAX","KHZ_POOL_BG","KHZ_FORM_MARKS"],"live":["ocrDeskInfo","KHZ_POOL_BG"]};   // (filled in by the build: tools/finish-src.js)
 let khzFinishP = null;
 // (2026.11.309 tried a second finishing thread — two pages finished at once. On the user's 12-processor PC it gained
 // nothing with the readings remembered (31 s against 30) and lost a lot with the pages read fresh (47 s against 32):
